@@ -7,6 +7,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+- Release `aarch64-unknown-linux-musl` 静态二进制，供 ARM64 Linux 容器使用
+
 ## [0.3.0] - 2026-08-31
 
 ### Added
