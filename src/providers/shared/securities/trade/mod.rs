@@ -45,7 +45,12 @@ pub(super) fn build_security_trade_transaction(
     // ETF 份额分拆：同时移除旧份额和添加新份额，无现金无 PnL
     if is_split_trade(context.transaction_type.as_deref()) {
         return build_split_transaction(
-            provider_name, display_name, options, match_result, config, context,
+            provider_name,
+            display_name,
+            options,
+            match_result,
+            config,
+            context,
         );
     }
 
@@ -200,7 +205,9 @@ fn build_split_transaction(
     let symbol = context.symbol.as_deref().unwrap_or("").to_string();
     let security_name = context.security_name.clone();
     let quantity = context.quantity.unwrap_or_default();
-    let narration = match_result.narration.clone()
+    let narration = match_result
+        .narration
+        .clone()
         .or(context.narration)
         .unwrap_or_else(|| format!("Split {}", symbol));
 
@@ -213,13 +220,17 @@ fn build_split_transaction(
     let account_plan = build_trade_account_plan(match_result, config, false);
 
     // 从 netPnl 获取总成本：netPnl 一般为负值，绝对值 = 原始 lot 总成本
-    let total_cost = context.extra.get("netPnl")
+    let total_cost = context
+        .extra
+        .get("netPnl")
         .and_then(|v| rust_decimal::Decimal::from_str_exact(v).ok())
         .map(|v| v.abs())
         .unwrap_or_default();
 
     // 新份额数 = position（分拆后持仓量）
-    let new_quantity = context.extra.get("position")
+    let new_quantity = context
+        .extra
+        .get("position")
         .and_then(|v| rust_decimal::Decimal::from_str_exact(v).ok())
         .unwrap_or(quantity);
 
@@ -261,8 +272,12 @@ fn build_split_transaction(
     tx = append_order_id(tx, provider_name, context.reference);
     tx = append_extra_metadata(tx, provider_name, context.extra);
     tx = apply_match_result(
-        tx, provider_name, match_result,
-        context.payee.or_else(|| Some(options.default_payee.to_string())),
+        tx,
+        provider_name,
+        match_result,
+        context
+            .payee
+            .or_else(|| Some(options.default_payee.to_string())),
         display_name,
     );
 

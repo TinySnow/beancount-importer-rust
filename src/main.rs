@@ -20,7 +20,11 @@
 
 use std::process;
 
-use beancount_importer_rust::{app, runtime::{self, cli::Cli}, utils::init::init_logger};
+use beancount_importer_rust::{
+    app,
+    runtime::{self, cli::Cli},
+    utils::init::init_logger,
+};
 use clap::Parser;
 use log::{debug, info};
 

@@ -92,11 +92,13 @@ struct BatchItem {
 pub fn run_batch(batch_path: &Path) -> ImporterResult<()> {
     let batch_dir = batch_path.parent().unwrap_or_else(|| Path::new("."));
     let content = fs::read_to_string(batch_path).map_err(|e| {
-        ImporterError::Io(e).with_context(format!("Failed to read batch file: {}", batch_path.display()))
+        ImporterError::Io(e).with_context(format!(
+            "Failed to read batch file: {}",
+            batch_path.display()
+        ))
     })?;
-    let batch: BatchConfig = serde_yaml::from_str(&content).map_err(|e| {
-        ImporterError::Yaml(e).with_context("Invalid batch YAML".to_string())
-    })?;
+    let batch: BatchConfig = serde_yaml::from_str(&content)
+        .map_err(|e| ImporterError::Yaml(e).with_context("Invalid batch YAML".to_string()))?;
 
     let batch_strict = batch.strict;
     let total = batch.imports.len();
@@ -105,24 +107,36 @@ pub fn run_batch(batch_path: &Path) -> ImporterResult<()> {
     // Batch 级 log_level 覆盖 CLI 默认值
     let log_level = match batch.log_level.as_deref() {
         Some("error") => crate::runtime::cli::log_level::LogLevel::Error,
-        Some("info")  => crate::runtime::cli::log_level::LogLevel::Info,
+        Some("info") => crate::runtime::cli::log_level::LogLevel::Info,
         Some("debug") => crate::runtime::cli::log_level::LogLevel::Debug,
         Some("trace") => crate::runtime::cli::log_level::LogLevel::Trace,
-        _             => crate::runtime::cli::log_level::LogLevel::Warn,
+        _ => crate::runtime::cli::log_level::LogLevel::Warn,
     };
     crate::utils::init::init_logger(log_level.to_level_filter());
 
     for (i, item) in batch.imports.iter().enumerate() {
-        info!("[{}/{}] provider={} source={}", i + 1, total, item.provider, item.source.display());
+        info!(
+            "[{}/{}] provider={} source={}",
+            i + 1,
+            total,
+            item.provider,
+            item.source.display()
+        );
 
         let resolve = |p: &Path| -> PathBuf {
-            if p.is_absolute() { p.to_path_buf() } else { batch_dir.join(p) }
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                batch_dir.join(p)
+            }
         };
 
         let source = resolve(&item.source);
 
         // config: 优先显式路径，否则默认 batch_dir/config.yml
-        let config = item.config.as_ref()
+        let config = item
+            .config
+            .as_ref()
             .map(|p| resolve(p))
             .unwrap_or_else(|| batch_dir.join("config.yml"));
 
@@ -197,15 +211,13 @@ pub fn run(cli: Cli) -> ImporterResult<()> {
     debug!("Config file: {}", cli.config.display());
 
     let registry = ProviderRegistry::global();
-    let provider = registry
-        .get(provider_name)
-        .ok_or_else(|| {
-            ImporterError::ProviderNotFound(format!(
-                "Unknown provider '{}'. Available providers: {:?}",
-                provider_name,
-                registry.list_providers()
-            ))
-        })?;
+    let provider = registry.get(provider_name).ok_or_else(|| {
+        ImporterError::ProviderNotFound(format!(
+            "Unknown provider '{}'. Available providers: {:?}",
+            provider_name,
+            registry.list_providers()
+        ))
+    })?;
 
     // 加载配置文件
     let loaded = load(&cli)?;
@@ -220,7 +232,9 @@ pub fn run(cli: Cli) -> ImporterResult<()> {
     // 解析源文件记录
     let raw_records = provider
         .parse(source, &loaded.mapping, &loaded.provider, cli.strict)
-        .map_err(|e| e.with_context(format!("Failed to parse source file: {}", source.display())))?;
+        .map_err(|e| {
+            e.with_context(format!("Failed to parse source file: {}", source.display()))
+        })?;
 
     // 输出解析的记录数量
     info!("Parsed {} records", raw_records.len());
@@ -240,12 +254,10 @@ pub fn run(cli: Cli) -> ImporterResult<()> {
     let mut output: Box<dyn Write> = match cli.output {
         Some(path) => {
             info!("Writing output to file: {}", path.display());
-            Box::new(
-                fs::File::create(&path).map_err(|e| {
-                    ImporterError::Io(e)
-                        .with_context(format!("Failed to create output file: {}", path.display()))
-                })?,
-            )
+            Box::new(fs::File::create(&path).map_err(|e| {
+                ImporterError::Io(e)
+                    .with_context(format!("Failed to create output file: {}", path.display()))
+            })?)
         }
         None => {
             debug!("Writing output to stdout");

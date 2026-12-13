@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::super::lot_matcher::consume_lots;
-use super::parser::{parse_seed_posting_line, parse_seed_transaction_date};
 use super::super::{InventoryLot, InventoryState};
+use super::parser::{parse_seed_posting_line, parse_seed_transaction_date};
 
 /// 从给定 seed 文件列表加载库存状态。
 ///

@@ -14,10 +14,7 @@ use log::{info, trace, warn};
 
 use crate::{
     error::{ImporterError, ImporterResult},
-    model::{
-        data::raw_record::RawRecord,
-        mapping::{field_mapping::FieldMapping},
-    },
+    model::{data::raw_record::RawRecord, mapping::field_mapping::FieldMapping},
 };
 
 mod field_resolver;

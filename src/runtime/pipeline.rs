@@ -41,11 +41,7 @@ impl Pipeline {
     #[allow(dead_code)]
     pub fn default() -> Self {
         Self {
-            stages: vec![
-                sort_stage,
-                inventory_stage,
-                pnl_stage,
-            ],
+            stages: vec![sort_stage, inventory_stage, pnl_stage],
         }
     }
 
@@ -103,9 +99,7 @@ impl Pipeline {
                     success_count += 1;
                     debug!(
                         "Record {} transformed: {} {}",
-                        success_count,
-                        transaction.date,
-                        transaction.narration
+                        success_count, transaction.date, transaction.narration
                     );
                     transactions.push(transaction);
                 }
@@ -157,13 +151,13 @@ impl<'a> Iterator for TransformIter<'a> {
         }
         self.records.next().map(|raw_record| {
             self.index += 1;
-            self.provider.transform(raw_record, self.rule_engine, self.config)
+            self.provider
+                .transform(raw_record, self.rule_engine, self.config)
                 .map_err(|error| {
                     self.errored = true;
                     ImporterError::Conversion(format!(
                         "Record {} transformation failed in strict mode: {}",
-                        self.index,
-                        error
+                        self.index, error
                     ))
                 })
         })
@@ -202,7 +196,13 @@ pub(crate) fn transform_records(
     strict_mode: bool,
 ) -> ImporterResult<Vec<Transaction>> {
     let pipeline = Pipeline::default();
-    pipeline.run(provider, raw_records, rule_engine, provider_config, strict_mode)
+    pipeline.run(
+        provider,
+        raw_records,
+        rule_engine,
+        provider_config,
+        strict_mode,
+    )
 }
 
 #[cfg(test)]

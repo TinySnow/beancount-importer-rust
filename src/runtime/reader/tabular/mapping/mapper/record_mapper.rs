@@ -13,10 +13,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     error::ImporterResult,
-    model::{
-        data::raw_record::RawRecord,
-        mapping::field_mapping::FieldMapping,
-    },
+    model::{data::raw_record::RawRecord, mapping::field_mapping::FieldMapping},
     utils::time::normalize_time_text,
 };
 

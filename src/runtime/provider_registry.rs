@@ -66,10 +66,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use once_cell::sync::Lazy;
 
-use crate::{
-    interface::provider::Provider,
-    providers,
-};
+use crate::{interface::provider::Provider, providers};
 
 /// 运行时供应商注册表。
 ///

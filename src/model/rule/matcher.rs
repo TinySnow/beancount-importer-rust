@@ -225,7 +225,8 @@ mod tests {
 
     #[test]
     fn test_equals_match() {
-        let condition = Condition::new_single("payee", ConditionOperator::Equals("Starbucks".to_string()));
+        let condition =
+            Condition::new_single("payee", ConditionOperator::Equals("Starbucks".to_string()));
         assert!(Matcher::matches(
             &condition,
             &make_record("Starbucks", dec!(10.00))
@@ -238,7 +239,10 @@ mod tests {
 
     #[test]
     fn test_regex_match() {
-        let condition = Condition::new_single("payee", ConditionOperator::Regex(Regex::new(r"(?i)coffee").expect("valid regex")));
+        let condition = Condition::new_single(
+            "payee",
+            ConditionOperator::Regex(Regex::new(r"(?i)coffee").expect("valid regex")),
+        );
         assert!(Matcher::matches(
             &condition,
             &make_record("Starbucks Coffee", dec!(10.00))
@@ -255,7 +259,8 @@ mod tests {
 
     #[test]
     fn test_greater_than_match() {
-        let condition = Condition::new_single("amount", ConditionOperator::GreaterThan(Decimal::from(100)));
+        let condition =
+            Condition::new_single("amount", ConditionOperator::GreaterThan(Decimal::from(100)));
         assert!(Matcher::matches(
             &condition,
             &make_record("Test", dec!(150.00))
@@ -276,10 +281,7 @@ mod tests {
         let condition = Condition {
             field: Some("type".to_string()),
             fields: Some(vec!["peer".to_string(), "item".to_string()]),
-            operator: ConditionOperator::In(vec![
-                "满尚科技".to_string(),
-                "骑行订单".to_string(),
-            ]),
+            operator: ConditionOperator::In(vec!["满尚科技".to_string(), "骑行订单".to_string()]),
         };
         assert!(Matcher::matches(&condition, &record));
 
@@ -299,11 +301,17 @@ mod tests {
         let condition = Condition {
             field: None,
             fields: Some(vec!["peer".to_string(), "item".to_string()]),
-            operator: ConditionOperator::Regex(Regex::new(r"蚂蚁财富-(.+)-买入").expect("valid regex")),
+            operator: ConditionOperator::Regex(
+                Regex::new(r"蚂蚁财富-(.+)-买入").expect("valid regex"),
+            ),
         };
 
         let mut captures = Vec::new();
-        assert!(Matcher::matches_with_captures(&condition, &record, &mut captures));
+        assert!(Matcher::matches_with_captures(
+            &condition,
+            &record,
+            &mut captures
+        ));
         assert_eq!(captures, vec!["天弘沪深300ETF联接C"]);
     }
 

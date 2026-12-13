@@ -19,6 +19,10 @@ where
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
 
     serde_yaml::from_str(content).map_err(|e| {
-        ImporterError::Yaml(e).with_context(format!("Failed to parse {}: {}", label, path.display()))
+        ImporterError::Yaml(e).with_context(format!(
+            "Failed to parse {}: {}",
+            label,
+            path.display()
+        ))
     })
 }
