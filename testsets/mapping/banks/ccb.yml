@@ -1,0 +1,33 @@
+# 白盒回归专用字段映射（对应 testsets/建设银行交易明细测试数据集.csv）。
+#
+# 白盒文件使用简化的 9 列格式；真实网银导出格式见
+# mapping/banks/ccb.yml 发布模板。
+
+date: "交易时间"
+payee: "交易对方"
+narration: "摘要"
+transaction_type: "收/支"
+
+amount:
+  column: "交易金额"
+  transform: abs
+
+status: "交易状态"
+reference: "交易流水号"
+
+date_formats:
+  - "%Y-%m-%d %H:%M:%S"
+  - "%Y-%m-%d"
+  - "%Y/%m/%d %H:%M:%S"
+  - "%Y/%m/%d"
+
+extra_fields:
+  payTime: "交易时间"
+  peer: "交易对方"
+  txType: "摘要"
+  type: "收/支"
+  amount: "交易金额"
+  status: "交易状态"
+  orderId: "交易流水号"
+  channel: "交易渠道"
+  note: "备注"

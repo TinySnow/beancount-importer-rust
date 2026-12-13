@@ -63,13 +63,18 @@
 ```bash
 cargo run -- --help
 
-# 用白盒样本做快速回归
-cargo run -- --provider alipay --source testsets/支付宝交易明细测试数据集.csv --config config/third_party/alipay.yml --output tmp/output/dev-alipay.beancount --log-level info
+# 用白盒样本做快速回归（使用 testsets/ 专用配置，避免与真实导出模板耦合）
+cargo run -- --provider alipay --source testsets/支付宝交易明细测试数据集.csv --config testsets/config/third_party/alipay.yml --global-config testsets/config/global.yml --output tmp/output/dev-alipay.beancount --log-level info
 cargo run -- --provider yinhe --source <your-yinhe-statement.xlsx> --config config/securities/yinhe.yml --output tmp/output/dev-yinhe.beancount --log-level info
 
 # 严格模式回归
-cargo run -- --provider alipay --source testsets/支付宝交易明细测试数据集.csv --config config/third_party/alipay.yml --strict --log-level info
+cargo run -- --provider alipay --source testsets/支付宝交易明细测试数据集.csv --config testsets/config/third_party/alipay.yml --global-config testsets/config/global.yml --strict --log-level info
 ```
+
+六家现金流供应商的白盒数据集已由 `tests/e2e_testsets.rs` 覆盖，`cargo test --quiet`
+会以严格模式跑完整链路。白盒配置位于 `testsets/config/` 与 `testsets/mapping/`，
+与发布模板 `config/`、`mapping/` 相互独立：前两者对齐白盒 CSV 的简化列名，后者对齐
+真实导出格式。详见 `testsets/白盒测试数据集说明.md`。
 
 ### 2.3 日志级别
 
@@ -86,7 +91,7 @@ cargo run -- --provider alipay --source testsets/支付宝交易明细测试数�
 ### 2.5 测试重点
 
 - 单元测试：规则条件匹配、metadata key 归一化、金额解析与 transform、Writer 输出语法。
-- 集成测试：不同 provider 真实样本、含说明头/多编码/列数不齐边界输入、strict 与非 strict 两种模式。
+- 集成测试：`tests/e2e_testsets.rs` 覆盖六家现金流供应商的白盒端到端回归；此外关注真实样本、含说明头/多编码/列数不齐边界输入、strict 与非 strict 两种模式。
 
 ## 3. 发布流程
 

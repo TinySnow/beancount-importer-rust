@@ -1,0 +1,27 @@
+# 白盒回归专用配置（对应 testsets/建设银行交易明细测试数据集.csv）。
+#
+# 与发布模板 config/banks/ccb.yml 相互独立：白盒文件使用简化的
+# 9 列格式，发布模板则对齐真实网银导出的多列格式。
+
+name: "建设银行"
+mapping_file: "../../mapping/banks/ccb.yml"
+
+default:
+  asset_account: "Assets:Bank:CCB:Checking"
+  expense_account: "Expenses:Unknown"
+  income_account: "Income:Unknown"
+  currency: "CNY"
+
+tabular_options:
+  delimiter: ","
+  flexible: true
+  encoding: "auto"
+
+skip_header_lines: 0
+has_header_row: true
+
+output:
+  date_format: "%Y-%m-%d"
+  decimal_places: 2
+
+rules: []

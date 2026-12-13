@@ -1,0 +1,18 @@
+# 白盒回归专用全局配置。
+#
+# 该文件仅供 testsets/ 下的白盒数据集与 tests/e2e_testsets.rs 使用，
+# 与发布包中的 config/global.yml 相互独立。发布模板面向真实导出文件，
+# 这里只需要提供稳定的默认值，避免回归结果受本机全局配置影响。
+
+default:
+  currency: CNY
+  expense_account: Expenses:Unknown
+  asset_account: Assets:Unknown
+  income_account: Income:Unknown
+
+output:
+  date_format: "%Y-%m-%d"
+  decimal_places: 2
+
+global_rules: []
+providers: {}

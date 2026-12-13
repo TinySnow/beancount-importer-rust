@@ -9,6 +9,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 - Release `aarch64-unknown-linux-musl` 静态二进制，供 ARM64 Linux 容器使用
+- `testsets/config/` 与 `testsets/mapping/` 回归专用配置：白盒数据集不再依赖发布模板
+- `tests/e2e_testsets.rs` 端到端回归：严格模式跑通六家现金流供应商，断言交易条数、方向分录、金额清洗与元数据
+
+### Fixed
+- 白盒数据集与配置漂移导致 wechat/jd/mt/icbc/ccb 在严格模式下 0 条成功（skip_header_lines 与列名不匹配）
+
+### Changed
+- 全仓 `cargo fmt` 格式化，`cargo fmt --check` 重新通过
 
 ## [0.3.0] - 2026-08-31
 
