@@ -163,3 +163,30 @@ fn uses_explicit_repo_interest_account_when_configured() {
         .any(|posting| posting.account == "Income:Broker:Galaxy:RepoInterest");
     assert!(has_expected_interest_account);
 }
+
+#[test]
+fn rejects_unknown_transaction_type_instead_of_guessing_sell() {
+    // 未知非空业务类型不能再按金额符号猜成卖出：必须显式报错。
+    let options = SecurityTransformOptions {
+        default_payee: "Galaxy",
+    };
+    let config = ProviderConfig {
+        default_asset_account: Some("Assets:Broker:Galaxy:Securities".to_string()),
+        ..ProviderConfig::default()
+    };
+
+    let error = build_security_trade_transaction(
+        "yinhe",
+        "银河证券",
+        options,
+        &MatchResult::default(),
+        &config,
+        make_context(dec!(15), "未知业务", "601881", dec!(100), Some(dec!(0))),
+    )
+    .expect_err("unknown transaction type must not be guessed as a sell");
+
+    let message = error.to_string();
+    assert!(message.contains("Cannot determine buy/sell direction"));
+    assert!(message.contains("未知业务"));
+    assert!(message.contains("601881"));
+}

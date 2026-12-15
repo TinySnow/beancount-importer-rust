@@ -93,7 +93,15 @@ pub(super) fn build_security_trade_transaction(
     let tx = Transaction::new(date, narration);
 
     // 交易方向与交易类型共同决定账户选型和金额符号。
-    let trade_direction = infer_trade_direction(transaction_type.as_deref(), amount);
+    let trade_direction =
+        infer_trade_direction(transaction_type.as_deref(), amount).ok_or_else(|| {
+            ImporterError::Conversion(format!(
+                "Cannot determine buy/sell direction for transaction type '{}' (symbol '{}'): \
+             neither buy nor sell keyword matched",
+                transaction_type.as_deref().unwrap_or(""),
+                symbol
+            ))
+        })?;
     let is_buy = trade_direction == TradeDirection::Buy;
     let repo_trade = is_repo_trade(&symbol, transaction_type.as_deref());
     let account_plan = build_trade_account_plan(match_result, config, is_buy);

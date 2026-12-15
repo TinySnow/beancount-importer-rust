@@ -14,6 +14,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 - 白盒数据集与配置漂移导致 wechat/jd/mt/icbc/ccb 在严格模式下 0 条成功（skip_header_lines 与列名不匹配）
+- 银河「红利入账」被当成 0 元卖出：带证券代码的现金收益现在按现金收益记账（借券商现金、贷收益账户，grossPnl/netPnl=0），不再冲减持仓；无法识别买卖方向的非空业务类型改为显式报错，不再用金额符号猜测
 
 ### Changed
 - 全仓 `cargo fmt` 格式化，`cargo fmt --check` 重新通过

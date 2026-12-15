@@ -14,6 +14,7 @@ use crate::{
 use super::{
     SecurityTransformOptions,
     context::SecurityRecordContext,
+    income::build_cash_income_transaction,
     logic::{TransactionKind, classify_transaction_kind},
     normalize::normalize_cash_currency,
     trade::build_security_trade_transaction,
@@ -55,28 +56,41 @@ pub(crate) fn transform_security_record(
     let context = SecurityRecordContext::from_record(record, cash_currency)?;
 
     // 先做语义分类，再路由到对应构建器。
-    if classify_transaction_kind(
+    match classify_transaction_kind(
         context.transaction_type.as_deref(),
         context.symbol.as_deref(),
-    ) == TransactionKind::CashTransfer
-    {
-        let tx = build_cash_transfer_transaction(
-            provider_name,
-            display_name,
-            &match_result,
-            config,
-            context,
-        )?;
-        return Ok(Some(tx));
+    ) {
+        TransactionKind::CashTransfer => {
+            let tx = build_cash_transfer_transaction(
+                provider_name,
+                display_name,
+                &match_result,
+                config,
+                context,
+            )?;
+            Ok(Some(tx))
+        }
+        TransactionKind::CashIncome => {
+            let tx = build_cash_income_transaction(
+                provider_name,
+                display_name,
+                options,
+                &match_result,
+                config,
+                context,
+            )?;
+            Ok(Some(tx))
+        }
+        TransactionKind::SecurityTrade => {
+            let tx = build_security_trade_transaction(
+                provider_name,
+                display_name,
+                options,
+                &match_result,
+                config,
+                context,
+            )?;
+            Ok(Some(tx))
+        }
     }
-
-    let tx = build_security_trade_transaction(
-        provider_name,
-        display_name,
-        options,
-        &match_result,
-        config,
-        context,
-    )?;
-    Ok(Some(tx))
 }

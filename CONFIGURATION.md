@@ -342,6 +342,7 @@ transaction_type: "收支类型"
 - **pnl_account：** `rules[].pnl_account` → `securities_accounts.pnl_account` → `default.income_account` → `Income:Investing:Capital-Gains`
 - **rounding_account：** `rules[].rounding_account` → `securities_accounts.rounding_account` → 从 fee_account 推导 → `Expenses:Investing:Rounding`
 - **repo_interest_account：** `securities_accounts.repo_interest_account` → `Income:Investing:Interest`
+- **现金收益账户（红利/股息/分红）：** `rules[].credit_account` → `securities_accounts.pnl_account` → `default.income_account` → `Income:Investing:Dividends`；现金腿 `rules[].debit_account` → `securities_accounts.cash_account` → 从 `default.asset_account` 推导
 
 ### 7.3 证券场景速查
 
@@ -352,6 +353,12 @@ transaction_type: "收支类型"
 | 逆回购买入 | 持仓增加(面值100/份) | 现金减少 | 差额→fee/rounding |
 | 逆回购到期 | 持仓减少 | 现金+利息入账 | 正差额→利息收入 |
 | 银证转账 | — | 现金变动 | 仅资产间划转，不涉及 pnl |
+| 红利/股息入账 | —（`quantity` 只是享有分红的股数） | 现金增加 | 全额入收益账户，grossPnl/netPnl 写 0 |
+
+交易类型含「红利/股息/分红/派息」（如银河 `红利入账`）时，即使记录带证券代码
+与数量也按现金收益处理，不生成持仓分录；`红利再投资`、`送股`、`转增` 不在此列。
+证券交易类型非空但无法识别买卖方向时直接报转换错误（不再用金额符号猜测卖出），
+需要时请在 rules 中用 `ignore: true` 显式忽略，或反馈补充业务类型。
 
 ## 8. 严格模式 (`--strict`)
 

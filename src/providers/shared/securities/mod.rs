@@ -9,6 +9,7 @@
 //! 对外暴露单一入口 `transform_security_record`。
 
 mod context;
+mod income;
 mod logic;
 mod normalize;
 mod posting;

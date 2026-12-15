@@ -17,10 +17,12 @@ use crate::model::{
     rule::{Rule, rule_engine::RuleEngine},
 };
 
+use super::YinheProvider;
 use super::{
     build_yinhe_interest_rollover_transaction, is_interest_rollover_without_symbol,
     normalize_yinhe_record,
 };
+use crate::interface::provider::Provider;
 
 #[test]
 fn recognizes_interest_rollover_without_symbol() {
@@ -109,5 +111,73 @@ fn builds_interest_rollover_transaction_into_interest_account() {
     assert_eq!(
         tx.postings[1].amount.as_ref().map(|value| value.number),
         Some(Decimal::new(-1234, 2))
+    );
+}
+
+#[test]
+fn dividend_is_cash_income_not_a_zero_price_sale() {
+    // 回归：银河「红利入账」带 601881 证券代码、100 股（享有分红的股数）、
+    // 单价 0、发生金额 +15。曾因“有证券代码即交易”+“正金额即卖出”被
+    // 当作 0 元卖出，冲掉 100 股并算出 grossPnl = -1190。
+    let mut record = RawRecord::new();
+    record.date = NaiveDate::from_ymd_opt(2026, 11, 13);
+    record.amount = Some(Decimal::new(15, 0));
+    record.currency = Some("CNY".to_string());
+    record.transaction_type = Some("红利入账".to_string());
+    record.symbol = Some("601881".to_string());
+    record.security_name = Some("中国银河".to_string());
+    record.quantity = Some(Decimal::new(100, 0));
+    record.unit_price = Some(Decimal::ZERO);
+    record.payee = Some("中国银河".to_string());
+    record.narration = Some("红利入账".to_string());
+    record
+        .extra
+        .insert("txType".to_string(), "红利入账".to_string());
+
+    let config = ProviderConfig {
+        default_asset_account: Some("Assets:Broker:Galaxy:Securities".to_string()),
+        securities_accounts: SecuritiesAccountsConfig {
+            cash_account: Some("Assets:Broker:Galaxy:Cash".to_string()),
+            pnl_account: Some("Income:Broker:Galaxy:PnL".to_string()),
+            ..SecuritiesAccountsConfig::default()
+        },
+        ..ProviderConfig::default()
+    };
+
+    let provider_rules: &'static [Rule] = Box::leak(Vec::<Rule>::new().into_boxed_slice());
+    let global: &'static GlobalConfig = Box::leak(Box::new(GlobalConfig::default()));
+    let rule_engine = RuleEngine::new(provider_rules, global);
+
+    let tx = YinheProvider
+        .transform(record, &rule_engine, &config)
+        .expect("dividend should transform")
+        .expect("dividend should not be ignored");
+
+    assert_eq!(tx.postings.len(), 2);
+    assert!(
+        tx.postings
+            .iter()
+            .all(|posting| !posting.account.contains("Securities")),
+        "dividend must not touch the securities holdings account"
+    );
+    assert_eq!(tx.postings[0].account, "Assets:Broker:Galaxy:Cash");
+    assert_eq!(tx.postings[1].account, "Income:Broker:Galaxy:PnL");
+    assert_eq!(
+        tx.postings[0].amount.as_ref().map(|value| value.number),
+        Some(Decimal::new(15, 0))
+    );
+    assert_eq!(
+        tx.postings[1].amount.as_ref().map(|value| value.number),
+        Some(Decimal::new(-15, 0))
+    );
+
+    use crate::model::config::meta_value::MetaValue;
+    assert_eq!(
+        tx.metadata.get("grossPnl"),
+        Some(&MetaValue::Number(Decimal::ZERO))
+    );
+    assert_eq!(
+        tx.metadata.get("netPnl"),
+        Some(&MetaValue::Number(Decimal::ZERO))
     );
 }
