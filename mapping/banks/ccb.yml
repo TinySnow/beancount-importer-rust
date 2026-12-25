@@ -3,6 +3,8 @@
 # 记账日、交易日期、交易时间、支出、收入、账户余额、币种、摘要、对方账号、对方户名、交易地点
 
 date: "交易日期"
+income_amount: "收入"
+expense_amount: "支出"
 payee: "对方户名"
 narration: "交易地点"
 currency: "币种"

@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### 导入正确性和兼容性
+
+- 保留旧版 YAML 扩展键兼容性。银河规则中的 `action.repo_interest_account` 占位键仍被忽略。批量导入先解析整批配置，再逐项写出。
+- 全部记录都被规则忽略时退出失败并保留旧文件。未引用的重复表头仅告警，收支分列不覆盖显式业务类型。
+- 正则捕获组现在保留可选分组的位置。未匹配的组替换为空字符串，后面的分组不再向前移位。
+
+- 银行收支分列显式配置，工行使用记账金额和记账币种。映射在处理行之前校验，数值解析拒绝夹杂非法字符的输入。
+- 证券按源时间处理同日成交，未配置历史账本也会匹配本批 FIFO。手续费从原始交易取值，规则生成的展示字段不参与收益计算。
+- 输出改为同目录独占写入并替换，批量任务拒绝重名输出。严格模式、配置校验和失败行为见 CONFIGURATION.md。
+- Rust 调用方需要迁移。ProviderConfig.output 使用 OutputOverrides，通过 resolve(&global.output) 生成 OutputConfig。RawRecord 增加源行号与时间，建议用 Default 构造。Transaction 使用 Transaction::new 和 builder 方法。使用 std::path::Path::with_added_extension 需要 Rust 1.91 或更新版本。
+
+
 ### Added
 - Release `aarch64-unknown-linux-musl` 静态二进制，供 ARM64 Linux 容器使用
 - `testsets/config/` 与 `testsets/mapping/` 回归专用配置：白盒数据集不再依赖发布模板

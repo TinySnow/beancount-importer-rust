@@ -1,0 +1,64 @@
+"""Benchmark whole CLI invocations on identical inputs, checking every output byte."""
+import argparse
+from pathlib import Path
+from statistics import median
+from subprocess import run
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("old", type=Path)
+parser.add_argument("new", type=Path)
+parser.add_argument("--runs", type=int, default=3)
+parser.add_argument("--lots", type=int, default=30000)
+args = parser.parse_args()
+if min(args.runs, args.lots) < 1:
+    parser.error("--runs and --lots must be positive")
+
+
+def measure(work, name, provider, csv, mapping, config=""):
+    (work / "input.csv").write_text(csv)
+    (work / "fields.yml").write_text(mapping)
+    (work / "provider.yml").write_text(config or "{}")
+    (work / "seed.bean").touch()
+    times = [[], []]
+    expected = None
+    for trial in range(args.runs):
+        for i in (trial % 2, 1 - trial % 2):
+            binary = (args.old, args.new)[i].resolve()
+            (work / "result.bean").unlink(missing_ok=True)
+            start = perf_counter()
+            run([binary, "-p", provider, "-s", "input.csv", "-c", "provider.yml",
+                 "-m", "fields.yml", "-o", "result.bean", "--strict", "-q"],
+                cwd=work, check=True)
+            times[i].append(perf_counter() - start)
+            result = (work / "result.bean").read_bytes()
+            if not result or expected is not None and result != expected:
+                raise ValueError(f"{name} output mismatch")
+            expected = result
+    old, new = map(median, times)
+    print(f"{name} rows={csv.count(chr(10))-1} old={old:.4f}s new={new:.4f}s "
+          f"speedup={old/new:.2f}x identical bytes={len(expected)}", flush=True)
+
+
+with TemporaryDirectory() as folder:
+    work = Path(folder)
+    cash = "day,value,shop\n" + "2026-02-01,30.10,shop-12345\n" * 10000
+    fields = "date: day\namount: value\n"
+    measure(work, "cash", "alipay", cash, fields + "payee: shop\n")
+    measure(work, "regex", "alipay", cash, fields +
+            r"payee: {column: shop, regex_extract: '^(\w+)-\d+$'}")
+    measure(work, "two extractions", "alipay", cash, fields +
+            r"payee: {column: shop, regex_extract: '^(\w+)-\d+$'}" + "\n" +
+            r"reference: {column: shop, regex_extract: '^\w+-(\d+)$'}")
+    rules = "rules:\n" + "".join(
+        f"  - conditions: [{{field: payee, equals: shop-{i}}}]\n"
+        f"    action: {{debit_account: 'Expenses:Shop{i}'}}\n"
+        for i in range(11346, 12346))
+    measure(work, "1000 exact rules", "alipay", cash, fields + "payee: shop\n", rules)
+    trades = ("day,side,symbol,units,price\n" +
+              "2026-02-01,buy,XYZ,1,10\n" * args.lots +
+              "2026-02-02,sell,XYZ,1,12\n" * args.lots)
+    measure(work, "FIFO", "futu", trades,
+            "date: day\ntransaction_type: side\nsymbol: symbol\nquantity: units\nunit_price: price\n",
+            "inventory_seed_files: [seed.bean]\n")

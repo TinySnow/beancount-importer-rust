@@ -4,13 +4,16 @@
 //! 选择现货或逆回购构建路径。
 
 mod accounts;
-mod repo;
-mod spot;
+use super::{
+    REPO_FACE_VALUE,
+    posting::{append_buy_fee_or_rounding, append_fee_delta, append_repo_interest_or_loss},
+};
+use rust_decimal::Decimal;
 
 use crate::{
     error::{ImporterError, ImporterResult},
     model::{
-        account::{amount::Amount, cost::Cost, posting::Posting},
+        account::{amount::Amount, cost::Cost, posting::Posting, price::Price},
         config::{meta_value::MetaValue, provider::ProviderConfig},
         rule::match_result::MatchResult,
         transaction::Transaction,
@@ -18,11 +21,7 @@ use crate::{
     providers::shared::{append_extra_metadata, append_order_id, apply_match_result},
 };
 
-use self::{
-    accounts::build_trade_account_plan,
-    repo::{RepoPostingInput, apply_repo_postings},
-    spot::{SpotPostingInput, apply_spot_postings},
-};
+use self::accounts::build_trade_account_plan;
 use super::{
     SecurityTransformOptions,
     context::SecurityRecordContext,
@@ -106,86 +105,88 @@ pub(super) fn build_security_trade_transaction(
     let repo_trade = is_repo_trade(&symbol, transaction_type.as_deref());
     let account_plan = build_trade_account_plan(match_result, config, is_buy);
 
-    let cash_amount = match amount {
+    let overflow =
+        || ImporterError::Conversion(format!("trade arithmetic out of range symbol={symbol}"));
+    let units = quantity.abs();
+    if units.is_zero() {
+        return Err(ImporterError::Conversion(format!(
+            "zero quantity for trade symbol={symbol}"
+        )));
+    }
+    let price = if repo_trade {
+        Decimal::from(REPO_FACE_VALUE)
+    } else if let Some(value) = unit_price {
+        value
+    } else {
+        amount
+            .ok_or_else(|| ImporterError::Conversion("missing both price and amount".into()))?
+            .abs()
+            .checked_div(units)
+            .ok_or_else(overflow)?
+    };
+    if price < Decimal::ZERO {
+        return Err(ImporterError::Conversion(format!(
+            "negative trade price symbol={symbol}"
+        )));
+    }
+    let principal = units.checked_mul(price).ok_or_else(overflow)?;
+    let fees = fee
+        .unwrap_or_default()
+        .checked_add(tax.unwrap_or_default())
+        .ok_or_else(overflow)?;
+    let cash = match amount {
         Some(value) => value.abs(),
-        None => {
-            let price = unit_price.ok_or_else(|| {
-                ImporterError::Conversion(
-                    "Missing cash amount and unit price for securities trade".to_string(),
-                )
-            })?;
-            quantity.abs() * price
-        }
+        None if is_buy => principal.checked_add(fees).ok_or_else(overflow)?,
+        None => principal.checked_sub(fees).ok_or_else(overflow)?,
     };
-
-    // 统一符号语义：买入数量为正/现金为负；卖出相反。
-    let signed_quantity = if is_buy {
-        quantity.abs()
+    if cash < Decimal::ZERO {
+        return Err(ImporterError::Conversion(
+            "fees exceed gross proceeds".into(),
+        ));
+    }
+    let delta = cash - principal;
+    let holdings = Posting::new(account_plan.holdings_account).with_amount(Amount::new(
+        if is_buy { units } else { -units },
+        commodity_symbol,
+    ));
+    let holdings = if is_buy || repo_trade {
+        holdings.with_cost(Cost::new(price, cash_currency.clone()))
     } else {
-        -quantity.abs()
+        holdings
+            .with_inferred_cost()
+            .with_price(Price::new(price, cash_currency.clone()))
     };
-    let signed_cash = if is_buy { -cash_amount } else { cash_amount };
-
-    // 逆回购与现货交易在持仓成本和差额归因上规则不同，拆分为两套构建器。
-    let mut tx = if repo_trade {
-        apply_repo_postings(RepoPostingInput {
+    let tx = tx.with_posting(holdings).with_posting(
+        Posting::new(account_plan.cash_account).with_amount(Amount::new(
+            if is_buy { -cash } else { cash },
+            cash_currency.clone(),
+        )),
+    );
+    let mut tx = if is_buy {
+        append_buy_fee_or_rounding(
             tx,
-            holdings_account: &account_plan.holdings_account,
-            cash_account: &account_plan.cash_account,
-            commodity_symbol: &commodity_symbol,
-            cash_currency: &cash_currency,
-            signed_quantity,
-            signed_cash,
-            quantity,
-            cash_amount,
-            is_buy,
-            fee_account: &account_plan.fee_account,
-            rounding_account: &account_plan.rounding_account,
-            interest_account: &account_plan.interest_account,
-        })
+            delta,
+            &cash_currency,
+            &account_plan.fee_account,
+            &account_plan.rounding_account,
+        )
+    } else if repo_trade {
+        append_repo_interest_or_loss(
+            tx,
+            delta,
+            &cash_currency,
+            &account_plan.interest_account,
+            &account_plan.fee_account,
+        )
     } else {
-        // 未给出单价时，允许由现金总额与数量反推单价。
-        let effective_price = match unit_price {
-            Some(price) => price,
-            None => {
-                if quantity.is_zero() {
-                    return Err(ImporterError::Conversion(
-                        "Missing unit price and quantity is zero".to_string(),
-                    ));
-                }
-                cash_amount / quantity.abs()
-            }
-        };
-
-        apply_spot_postings(SpotPostingInput {
-            tx,
-            holdings_account: &account_plan.holdings_account,
-            cash_account: &account_plan.cash_account,
-            commodity_symbol: &commodity_symbol,
-            cash_currency: &cash_currency,
-            signed_quantity,
-            signed_cash,
-            quantity,
-            cash_amount,
-            is_buy,
-            effective_price,
-            fee_account: &account_plan.fee_account,
-            rounding_account: &account_plan.rounding_account,
-            pnl_account: &account_plan.pnl_account,
-        })
+        append_fee_delta(tx, -delta, &cash_currency, &account_plan.fee_account)
+            .with_posting(Posting::new(account_plan.pnl_account))
     };
-
+    tx.trade_fees = fees;
     tx = tx.with_meta("symbol", MetaValue::String(symbol));
     if let Some(security_name) = security_name {
         tx = tx.with_meta("securityName", MetaValue::String(security_name));
     }
-    if let Some(fee) = fee {
-        tx = tx.with_meta("fee", MetaValue::Number(fee));
-    }
-    if let Some(tax) = tax {
-        tx = tx.with_meta("tax", MetaValue::Number(tax));
-    }
-
     tx = append_order_id(tx, provider_name, reference);
     tx = append_extra_metadata(tx, provider_name, extra);
     tx = apply_match_result(
@@ -195,6 +196,13 @@ pub(super) fn build_security_trade_transaction(
         payee.or_else(|| Some(options.default_payee.to_string())),
         display_name,
     );
+
+    if let Some(fee) = fee {
+        tx = tx.with_meta("fee", MetaValue::Number(fee));
+    }
+    if let Some(tax) = tax {
+        tx = tx.with_meta("tax", MetaValue::Number(tax));
+    }
 
     Ok(tx)
 }
@@ -210,9 +218,15 @@ fn build_split_transaction(
 ) -> ImporterResult<Transaction> {
     let date = context.date;
     let cash_currency = context.cash_currency;
-    let symbol = context.symbol.as_deref().unwrap_or("").to_string();
+    let symbol = context
+        .symbol
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ImporterError::Conversion("missing split symbol".into()))?;
     let security_name = context.security_name.clone();
-    let quantity = context.quantity.unwrap_or_default();
+    let quantity = context
+        .quantity
+        .filter(|v| !v.is_zero())
+        .ok_or_else(|| ImporterError::Conversion("missing or zero split quantity".into()))?;
     let narration = match_result
         .narration
         .clone()
@@ -227,24 +241,30 @@ fn build_split_transaction(
 
     let account_plan = build_trade_account_plan(match_result, config, false);
 
-    // 从 netPnl 获取总成本：netPnl 一般为负值，绝对值 = 原始 lot 总成本
-    let total_cost = context
-        .extra
-        .get("netPnl")
-        .and_then(|v| rust_decimal::Decimal::from_str_exact(v).ok())
-        .map(|v| v.abs())
-        .unwrap_or_default();
-
-    // 新份额数 = position（分拆后持仓量）
-    let new_quantity = context
-        .extra
-        .get("position")
-        .and_then(|v| rust_decimal::Decimal::from_str_exact(v).ok())
-        .unwrap_or(quantity);
+    let decimal = |field: &str| {
+        context
+            .extra
+            .get(field)
+            .map(|value| {
+                crate::utils::decimal::parse_decimal(value)
+                    .ok_or_else(|| ImporterError::Conversion(format!("invalid split {field}")))
+            })
+            .transpose()
+    };
+    let total_cost = decimal("netPnl")?.unwrap_or_default().abs();
+    let new_quantity = decimal("position")?.unwrap_or(quantity);
 
     // 新成本价 = 总成本 / 新份额数
-    let new_unit_cost = if !new_quantity.is_zero() && !total_cost.is_zero() {
-        (total_cost / new_quantity).round_dp(4)
+    if new_quantity <= Decimal::ZERO {
+        return Err(ImporterError::Conversion(
+            "split position must be positive".into(),
+        ));
+    }
+    let new_unit_cost = if !total_cost.is_zero() {
+        total_cost
+            .checked_div(new_quantity)
+            .ok_or_else(|| ImporterError::Conversion("split unit cost overflow".into()))?
+            .round_dp(4)
     } else {
         rust_decimal::Decimal::ZERO
     };

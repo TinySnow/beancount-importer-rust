@@ -42,11 +42,22 @@ pub enum MetaValue {
     Amount(Amount),
 }
 
+pub(crate) fn escape_string(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains(['\\', '"', '\n', '\r']) {
+        return raw.into();
+    }
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .into()
+}
+
 impl fmt::Display for MetaValue {
     /// 按 Beancount 友好的文本格式输出元数据值。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MetaValue::String(s) => write!(f, "\"{}\"", s),
+            MetaValue::String(s) => write!(f, "\"{}\"", escape_string(s)),
             MetaValue::Number(n) => write!(f, "{}", n),
             MetaValue::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
             MetaValue::Date(d) => write!(f, "{}", d.format("%Y-%m-%d")),

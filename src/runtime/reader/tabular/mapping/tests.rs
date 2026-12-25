@@ -72,7 +72,7 @@ fn strict_mode_fails_on_mapping_error() {
 }
 
 #[test]
-fn non_strict_mode_skips_mapping_error() {
+fn invalid_regex_is_a_configuration_error_even_in_non_strict_mode() {
     let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
 
     let mapping = FieldMapping {
@@ -95,10 +95,10 @@ fn non_strict_mode_skips_mapping_error() {
         pre_parse_errors: 0,
     };
 
-    let result = reader
+    let error = reader
         .map_table_to_records(table, Some(&mapping))
-        .expect("non-strict mode should keep going");
-    assert!(result.is_empty());
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid regex_extract"));
 }
 
 #[test]

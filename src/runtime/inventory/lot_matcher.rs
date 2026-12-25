@@ -25,48 +25,31 @@ pub(super) struct MatchedLot {
 /// - `target_cost` 为 `Some` 时，仅消费满足成本约束的 lot；
 /// - 返回的第二个值若非零，表示库存不足或成本过滤后无法完全匹配。
 pub(super) fn consume_lots(
-    lots: &mut Vec<InventoryLot>,
+    lots: &mut std::collections::VecDeque<InventoryLot>,
     mut remaining: Decimal,
     target_cost: Option<&Cost>,
 ) -> (Vec<MatchedLot>, Decimal) {
     let mut matched_lots = Vec::new();
 
-    for lot in lots.iter_mut() {
-        if remaining.is_zero() {
-            break;
-        }
-        // 已耗尽 lot 可直接跳过，避免产生 0 数量匹配。
-        if lot.remaining.is_zero() {
+    // A normal FIFO sale only visits lots it consumes. For an explicit cost,
+    // preserve unmatched lots in their original order.
+    let mut index = 0;
+    while !remaining.is_zero() && index < lots.len() {
+        let lot = &mut lots[index];
+        if target_cost.is_some_and(|cost| !cost_matches(&lot.cost, cost)) {
+            index += 1;
             continue;
         }
-        // 在指定目标成本时，只允许消费完全匹配的 lot。
-        if let Some(target_cost) = target_cost
-            && !cost_matches(&lot.cost, target_cost)
-        {
-            continue;
-        }
-
-        let matched = if lot.remaining <= remaining {
-            lot.remaining
+        let quantity = lot.remaining.min(remaining);
+        lot.remaining -= quantity;
+        remaining -= quantity;
+        let cost = if lot.remaining.is_zero() {
+            lots.remove(index).expect("valid lot index").cost
         } else {
-            remaining
+            lot.cost.clone()
         };
-
-        if matched.is_zero() {
-            continue;
-        }
-
-        lot.remaining -= matched;
-        remaining -= matched;
-
-        matched_lots.push(MatchedLot {
-            quantity: matched,
-            cost: lot.cost.clone(),
-        });
+        matched_lots.push(MatchedLot { quantity, cost });
     }
-
-    // 清理已完全消费的 lot，保持库存结构紧凑。
-    lots.retain(|lot| !lot.remaining.is_zero());
     (matched_lots, remaining)
 }
 

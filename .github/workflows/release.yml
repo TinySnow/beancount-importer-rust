@@ -13,7 +13,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --doc
+
   build:
+    needs: test
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:

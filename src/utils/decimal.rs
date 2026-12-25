@@ -12,7 +12,6 @@
 //! ```
 
 use rust_decimal::Decimal;
-use std::str::FromStr;
 
 /// 解析数值字符串。
 ///
@@ -38,21 +37,39 @@ use std::str::FromStr;
 /// ```
 pub fn parse_decimal(s: &str) -> Option<Decimal> {
     let s = s.trim();
-    if s.is_empty() {
+    let units = [
+        "CNY", "RMB", "USD", "HKD", "EUR", "GBP", "JPY", "¥", "￥", "$", "€", "£", "元",
+    ];
+    let s = if s.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.'))
+        && s.ends_with(|ch: char| ch.is_ascii_digit())
+    {
+        s
+    } else {
+        units
+            .iter()
+            .find_map(|u| s.strip_prefix(u).or_else(|| s.strip_suffix(u)))
+            .unwrap_or(s)
+            .trim()
+    };
+    // Keep signs and grouping strict: never turn "12x34" into 1234.
+    if !s
+        .bytes()
+        .all(|c| c.is_ascii_digit() || b"+-,.".contains(&c))
+    {
         return None;
     }
-
-    // 移除货币符号和千分位
-    let cleaned: String = s
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+')
-        .collect();
-
-    if cleaned.is_empty() {
+    if !s.contains(',') {
+        return Decimal::from_str_exact(s).ok();
+    }
+    let (integer, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let mut groups = integer.trim_start_matches(['+', '-']).split(',');
+    if fraction.contains(',')
+        || !(1..=3).contains(&groups.next()?.len())
+        || groups.any(|g| g.len() != 3)
+    {
         return None;
     }
-
-    Decimal::from_str(&cleaned).ok()
+    Decimal::from_str_exact(&s.replace(',', "")).ok()
 }
 
 /// 解析数值并应用可选变换。

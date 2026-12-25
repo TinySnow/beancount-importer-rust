@@ -5,8 +5,8 @@
 ## 1. 配置加载顺序
 
 1. `--global-config` → 否则 `config/global.yml`
-2. `--config` → 否则 `config/<banks|third_party|securities>/<provider>.yml` → 否则 `global.yml` 中的 `providers.<provider>`
-3. `mapping_file` → 否则 `mapping/<category>/<provider>.yml` → 否则内嵌映射
+2. `--config`（省略时先找 `config.yml`）→ 否则 `config/<banks|third_party|securities>/<provider>.yml` → 否则 `global.yml` 中的 `providers.<provider>`
+3. `--mapping` → 否则 `mapping_file` → 否则 `mapping/<category>/<provider>.yml` → 否则内嵌映射
 
 补充规则：
 
@@ -87,11 +87,19 @@ Excel 导出字面值自动清洗：`="0"` → `0`、`="240599141221"` → `2405
 | `open_date` | `open` 日期，不填用最早交易日 |
 | `booking_method` | lot 匹配方法（如 `"FIFO"`） |
 
-writer 自动输出 `commodity`、metadata 按 key 排序、优先使用本次导入内的买入持仓做 lot 拆分。
+Writer 自动输出 `commodity`，metadata 按键排序。供应商显式写出的 `decimal_places: 2` 和 `emit_open_directives: false` 会覆盖全局值。精度范围为 0 到 28。
+
+FIFO 在没有历史文件时也会匹配本批买卖。同日交易优先参考源数据的委托日期和执行时间，同一时刻保持源文件顺序。跨期持仓按交易日期回放，忽略本批最早交易日及之后的历史记录。请提供完整的期初持仓，尤其要注意跨期部分卖出的情况。找不到足够持仓时，未匹配部分保留 `{}`，整笔卖出不计算收益，日志提示 `unmatched`。
+
+本地成本匹配只支持 FIFO。其他 `booking_method` 由 Beancount 处理，不能同时指定 `inventory_seed_files`。关闭自动 `open` 时，请在主账本声明匹配方法。历史文件读取错误会阻止写出。历史解析器支持本工具生成的常见交易和成本格式，不能替代完整的 Beancount 解析器。
 
 ## 5. 规则系统
 
 ### 5.1 定义
+
+规则中的正则匹配按原始分组编号替换。举例来说，`^(pre)?(foo)$` 匹配 `foo` 后，`{1}` 为空，`{2}` 为 `foo`。
+
+为兼容已有规则，`action` 内未知字段会被忽略。`action.repo_interest_account` 不会设置收益账户。请使用供应商配置中的 `securities_accounts.repo_interest_account`。
 
 ```yaml
 - name: "餐饮支出"
@@ -291,7 +299,7 @@ payee:
 
 | Provider | skip_header | encoding | delimiter | 货币 | 源列名（关键字段） |
 |----------|------------|----------|-----------|------|-------------------|
-| icbc | 6 | auto | `,` | CNY | 交易时间/交易对方/摘要/收入金额/支出金额/余额 |
+| icbc | 6 | auto | `,` | CNY | 交易日期/对方户名/记账金额(收入)/记账金额(支出)/记账币种 |
 | ccb | 5 | auto | `,` | CNY | 交易日期/摘要/收入/支出/余额 |
 | dzccb | 0 | auto | `,` | CNY | 交易日期/摘要/收入/支出/余额 |
 | alipay | 23 | auto | `,` | CNY | 交易时间/交易对方/商品/收/支/交易状态/交易类型/交易单号 |
@@ -310,7 +318,9 @@ income_amount: { column: "收入金额", transform: abs }
 expense_amount: { column: "支出金额", transform: abs }
 ```
 
-工具自动合并为单一 `amount` 字段（收入为正，支出为负）。
+两列须同时声明，且不能再配置 `amount`。导入器取非零一侧的绝对值作为 `amount`，方向由非零列决定。显式映射的 `transaction_type`（如“消费”“退款”）保留给规则使用。缺省时以“收入”或“支出”补齐。规则可以通过 `type` 匹配方向，显式配置 `extra_fields.type` 时保留该列的内容。两侧同时非零会报错。工行模板把记账金额和记账币种配对，原币金额不会替代记账金额。
+
+单列金额中允许常见货币前后缀和规范千分位。无法解析的金额、夹杂文字的数字和溢出值都会产生行级错误。
 
 ### 6.6 金额与方向的三种映射模式
 
@@ -362,7 +372,24 @@ transaction_type: "收支类型"
 
 ## 8. 严格模式 (`--strict`)
 
-解析阶段列数异常、转换失败均立即退出。默认（非 strict）下坏行跳过并继续。
+严格模式拒绝缺少显式映射列、列数异常和转换错误。默认模式对可恢复的行级错误告警并跳过。配置错误、无可用行和转换后零笔交易都会以非零状态退出，已有输出文件保持不变。即使全部记录命中 `ignore: true` 也会触发这项保护。批量导入的命令行 `--strict` 覆盖任务中的 `strict: false`。
+
+### 写出和故障定位
+
+使用 `--strict --log-level info` 并将 `-o` 指向新的检查文件。按下面的顺序核对日志，避免直接重跑覆盖已有账本。
+
+| 日志线索 | 首先检查 |
+|---|---|
+| `batch`、`task`、`provider`、`source` | 定位出错任务与账单，确认路径和来源 |
+| `stage=config`、`stage=read` | 检查 YAML 字段、实际表头、编码、说明行和映射列名 |
+| `line`、`stage=transform` | 回看源文件行号，核对方向、金额、成交数量和单价 |
+| `stage=inventory`、`stage=pnl` | 检查历史持仓、成本与成交币种、是否缺少前期买入 |
+| `stage=reserve` | 查看同名 `.importing` 是否仍由其他进程写入。确认进程已退出后，先将残留文件移到其他目录保存 |
+| `stage=write`、`stage=sync`、`stage=commit` | 检查剩余空间、目录权限与文件占用，确认旧文件仍可读取 |
+
+批量导入先解析所有任务的 YAML 配置和映射，任一任务的 YAML 无法解析时不会替换任何目标。账单表头与业务数据在各任务执行时校验。映射引用的同名列有歧义时会报错，未使用的重复列会被忽略并记录告警。
+
+每个输出文件在同目录独占创建临时文件，写完并同步后再替换目标。多个批量任务不能指向同一个输出文件。批次中已提交的其他文件不会自动回滚。标准输出无法回滚，建议用 `-o` 写入正式账本。
 
 ## 9. 日志故障排查
 
@@ -373,7 +400,7 @@ transaction_type: "收支类型"
 | `Invalid budgets YAML` | YAML 语法错误 | 缩进是否一致，逗号是否缺失 |
 | `Unknown provider` | provider 名拼写错误 | `-p` 参数是否与注册名一致 |
 | `...records parsed` 之后无输出 | 所有记录均被规则忽略 | 检查 ignore 规则、mapping 字段映射 |
-| `Transformation complete: X success / Y ignored / Z failed` | 存在失败或忽略记录 | 非 strict 下 Y/Z 不为 0 需人工检查 |
+| `stage=transform provider=… imported=X ignored=Y failed=Z` | 存在失败或忽略记录 | 非 strict 下 Y/Z 不为 0 需人工检查 |
 
 调试命令：
 

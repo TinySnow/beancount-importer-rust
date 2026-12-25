@@ -24,7 +24,7 @@
 
 ### 1.2 模块分层
 
-- **`runtime`**：入口编排与 I/O。`config_loader/*` 加载合并配置、`cli/*` 参数模型、`reader/tabular/*` CSV/XLSX 读取、`writer/beancount_writer/*` 文本渲染、`provider_registry.rs` provider 注册表、`pipeline.rs` 可插拔流水线（默认：排序→库存补全→PnL 标注；银行/三方用 `cashflow_only()` 仅排序）、`sorting.rs` 稳定排序、`inventory/*` lot 补全、`pnl.rs` 逐笔收益元数据。
+- **`runtime`**：入口编排与 I/O。`config_loader/*` 加载合并配置、`cli/*` 参数模型、`reader/tabular/*` CSV/XLSX 读取、`writer/beancount_writer/*` 文本渲染、`provider_registry.rs` provider 注册表、`pipeline.rs` 按源成交时间处理证券交易，按输出顺序排列现金流，仅对有成本的交易执行库存与收益计算、`sorting.rs` 稳定排序、`inventory/*` lot 补全、`pnl.rs` 逐笔收益元数据。
 - **`interface`**：`Provider` trait（`name/description/display_name/parse/transform`）+ `parse_tabular_source` 辅助函数。
 - **`model`**：纯领域层。`data/raw_record.rs` 中间记录、`rule/*` 规则、`transaction/*` 交易模型、`account/*` `config/*` `mapping/*` 数据结构。
 - **`providers`**：`third_party/*` `banks/*` `securities/*` 各供应商；`shared/cashflow/*` 通用收支模型、`shared/securities/*` 通用证券模型、`shared/transaction_enricher.rs` 元数据写入。
@@ -90,6 +90,20 @@ cargo run -- --provider alipay --source testsets/支付宝交易明细测试数�
 
 ### 2.5 测试重点
 
+`tests/financial_regressions.rs` 直接启动二进制，覆盖发布模板的外币记账、同日多笔买卖和手续费、跨期持仓、坏金额与溢出、配置覆盖和字符串转义。`tests/output_faults.rs` 用回环 TCP、短写、写入中断、超时验证 `Write` 接口。CLI 本身不依赖网络。
+
+`tests/fixtures/yinhe.xlsx` 为合成数据，只含说明行、表头、利息归本和一买一卖。对应的批量回归测试使用内嵌银河映射，在隔离目录内写出结果，同时检查第二个任务配置错误时第一个任务的旧账本不变。
+
+对比性能时先保留旧版 release 二进制，使用同一工具链编译改动，再运行以下命令。
+
+```sh
+cargo build --release --locked
+python3 scripts/bench_import.py /path/to/old-binary target/release/beancount-importer-rust --runs 3 --lots 50000
+```
+
+脚本交替运行新旧二进制，计时包括进程启动、配置加载、读入、转换和文件写出，每次逐字节检查输出。测试数据生成与比对耗时不计入。只有单字段必要等值条件进入规则索引，多字段和 OR 条件保留完整匹配。每次修改索引需验证顺序、覆盖和 terminal 行为。
+
+
 - 单元测试：规则条件匹配、metadata key 归一化、金额解析与 transform、Writer 输出语法。
 - 集成测试：`tests/e2e_testsets.rs` 覆盖六家现金流供应商的白盒端到端回归；此外关注真实样本、含说明头/多编码/列数不齐边界输入、strict 与非 strict 两种模式。
 
@@ -134,22 +148,20 @@ git push origin v0.2.0
 
 ### 4.2 需要改哪些文件
 
-新增现金流 provider：
+新增普通现金流 provider 只需三处改动。
 
-1. `src/providers/<category>/<name>.rs`
-2. `src/providers/<category>/mod.rs`（`pub mod <name>;` + `all()` 添加实例）
-3. `src/runtime/provider_registry.rs`（`registry.register(...)`）
-4. `config/<category>/<name>.yml`
-5. `mapping/<category>/<name>.yml`
+1. 在 `src/providers/<category>/mod.rs` 声明 `cashflow_provider!`，将实例加入 `all()`。注册表自动汇总各类别。
+2. 添加 `config/<category>/<name>.yml`。
+3. 添加 `mapping/<category>/<name>.yml`。
 
 证券 provider 额外：`securities_accounts.cash_account`（强烈建议显式配置）+ `output.booking_method: "FIFO"`。
 
 ### 4.3 建议执行顺序
 
 1. 确定 `provider id`（小写、稳定、不要改名）。
-2. 复制最接近的现有 provider 文件为新文件。
-3. 先接通 Rust 最小骨架（`name/description/transform`）。
-4. 修改 `mod.rs` + `provider_registry` 注册。
+2. 检查能否复用现金流声明或证券转换函数。
+3. 特殊业务单独实现 `Provider::transform`，通用表格可以复用默认的 `parse`。
+4. 在所属类别的 `all()` 中添加实例。
 5. 写 `mapping` 最小版（先保证 `date`、`amount` 可读）。
 6. 写 `config` 最小版（`default.*` + 读取参数）。
 7. 真实样本跑普通模式，确认产出 `.beancount`。
@@ -271,110 +283,13 @@ rules: []
 
 ### 4.6 Rust provider 模板
 
-现金流：
+普通现金流可以直接在类别模块使用以下声明。
 
 ```rust
-use std::path::Path;
-
-use crate::{
-    error::ImporterResult,
-    interface::provider::{Provider, parse_tabular_source},
-    model::{
-        config::provider::ProviderConfig,
-        data::raw_record::RawRecord,
-        mapping::field_mapping::FieldMapping,
-        rule::rule_engine::RuleEngine,
-        transaction::Transaction,
-    },
-    providers::shared::{CashflowTransformOptions, transform_cashflow_record},
-};
-
-const XXX_OPTIONS: CashflowTransformOptions = CashflowTransformOptions {
-    default_asset_fallback: "Assets:XXX",
-};
-
-pub struct XxxProvider;
-
-impl Provider for XxxProvider {
-    fn name(&self) -> &'static str { "xxx" }
-
-    fn description(&self) -> &'static str { "XXX statement importer" }
-
-    fn display_name(&self) -> &'static str { "某某平台" }
-
-    fn parse(
-        &self,
-        path: &Path,
-        mapping: &FieldMapping,
-        config: &ProviderConfig,
-        strict_mode: bool,
-    ) -> ImporterResult<Vec<RawRecord>> {
-        parse_tabular_source(path, mapping, config, strict_mode)
-    }
-
-    fn transform(
-        &self,
-        record: RawRecord,
-        rule_engine: &RuleEngine,
-        config: &ProviderConfig,
-    ) -> ImporterResult<Option<Transaction>> {
-        transform_cashflow_record(
-            self.name(),
-            self.display_name(),
-            XXX_OPTIONS,
-            record,
-            rule_engine,
-            config,
-        )
-    }
-}
+cashflow_provider!(example, ExampleProvider, "示例银行", "Example Bank", "Assets:Bank:Example");
 ```
 
-证券：
-
-```rust
-use crate::{
-    error::ImporterResult,
-    interface::provider::Provider,
-    model::{
-        config::provider::ProviderConfig,
-        data::raw_record::RawRecord,
-        rule::rule_engine::RuleEngine,
-        transaction::Transaction,
-    },
-    providers::shared::{SecurityTransformOptions, transform_security_record},
-};
-
-const XXX_OPTIONS: SecurityTransformOptions = SecurityTransformOptions {
-    default_payee: "XXX",
-};
-
-pub struct XxxProvider;
-
-impl Provider for XxxProvider {
-    fn name(&self) -> &'static str { "xxx" }
-
-    fn description(&self) -> &'static str { "XXX securities statement importer" }
-
-    fn display_name(&self) -> &'static str { "某某证券" }
-
-    fn transform(
-        &self,
-        record: RawRecord,
-        rule_engine: &RuleEngine,
-        config: &ProviderConfig,
-    ) -> ImporterResult<Option<Transaction>> {
-        transform_security_record(
-            self.name(),
-            self.display_name(),
-            XXX_OPTIONS,
-            record,
-            rule_engine,
-            config,
-        )
-    }
-}
-```
+证券适配器可参考 `src/providers/securities/futu.rs`。只有涉及特殊业务归一化时才需要类似银河证券的单独分支。
 
 ### 4.7 何时需要特化逻辑
 

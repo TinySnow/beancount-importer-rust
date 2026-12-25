@@ -32,9 +32,32 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// 收支分列提供的资金方向独立于银行的业务类型、规则字段和金额符号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CashflowDirection {
+    Income,
+    Expense,
+}
+
+impl CashflowDirection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Income => "收入",
+            Self::Expense => "支出",
+        }
+    }
+}
+
 /// 从源账单解析出的标准化中间记录。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawRecord {
+    /// Physical source line, never exposed as user metadata.
+    #[serde(skip)]
+    pub source_line: usize,
+    #[serde(skip)]
+    pub executed_at: Option<chrono::NaiveTime>,
+    #[serde(skip)]
+    pub split_direction: Option<CashflowDirection>,
     /// 交易日期。
     pub date: Option<NaiveDate>,
     /// 交易金额（正负方向由上游解析规则决定）。

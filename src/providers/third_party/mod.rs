@@ -32,10 +32,28 @@
 //! assert_eq!(wechat.name(), "wechat");
 //! ```
 
-pub mod alipay;
-pub mod jd;
-pub mod mt;
-pub mod wechat;
+cashflow_provider!(
+    alipay,
+    AlipayProvider,
+    "支付宝",
+    "Alipay statement importer",
+    "Assets:Alipay"
+);
+cashflow_provider!(jd, JdProvider, "京东", "JD statement importer", "Assets:JD");
+cashflow_provider!(
+    mt,
+    MtProvider,
+    "美团",
+    "Meituan statement importer",
+    "Assets:Meituan"
+);
+cashflow_provider!(
+    wechat,
+    WechatProvider,
+    "微信",
+    "WeChat statement importer",
+    "Assets:WeChat"
+);
 
 use std::sync::Arc;
 

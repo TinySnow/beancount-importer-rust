@@ -34,7 +34,7 @@
 //! assert!(Matcher::matches(&amount_condition, &record));
 //! ```
 
-use std::{borrow::Cow, str::FromStr};
+use std::borrow::Cow;
 
 use rust_decimal::Decimal;
 
@@ -65,7 +65,10 @@ impl Matcher {
         record: &RawRecord,
         captures: &mut Vec<String>,
     ) -> bool {
-        let field_names = condition.field_names();
+        let field_names = condition
+            .field
+            .iter()
+            .chain(condition.fields.iter().flatten());
 
         for field_name in field_names {
             let field_value = Self::field_value(record, field_name);
@@ -84,8 +87,8 @@ impl Matcher {
                 ConditionOperator::Regex(regex) => match field_value.as_deref() {
                     Some(value) => match regex.captures(value) {
                         Some(caps) => {
-                            for cap in caps.iter().skip(1).flatten() {
-                                captures.push(cap.as_str().to_string());
+                            for cap in caps.iter().skip(1) {
+                                captures.push(cap.map_or("", |hit| hit.as_str()).to_string());
                             }
                             true
                         }
@@ -150,7 +153,7 @@ impl Matcher {
     ///
     /// 对于标准强类型字段（日期、数值）会按统一格式转换成字符串，
     /// 其余字段通过 `record.get` 走扩展字段回退链路。
-    fn field_value<'a>(record: &'a RawRecord, field_name: &str) -> Option<Cow<'a, str>> {
+    pub(super) fn field_value<'a>(record: &'a RawRecord, field_name: &str) -> Option<Cow<'a, str>> {
         match field_name {
             "date" => record
                 .date
@@ -189,22 +192,8 @@ impl Matcher {
             "unit_price" => record.unit_price,
             "fee" => record.fee,
             "tax" => record.tax,
-            _ => Self::parse_decimal(fallback),
+            _ => fallback.and_then(crate::utils::decimal::parse_decimal),
         }
-    }
-
-    /// 从字符串字段中提取并解析十进制数值。
-    ///
-    /// 实现会过滤掉非数字/符号字符，兼容如 `"CNY -12.30"` 这类输入。
-    fn parse_decimal(value: Option<&str>) -> Option<Decimal> {
-        value.and_then(|raw| {
-            // 保留十进制解析所需字符，尽量容忍上游字段夹带单位或文本。
-            let cleaned: String = raw
-                .chars()
-                .filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == '-' || *ch == '+')
-                .collect();
-            Decimal::from_str(&cleaned).ok()
-        })
     }
 }
 

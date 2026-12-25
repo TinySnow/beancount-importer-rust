@@ -12,14 +12,12 @@ mod inventory;
 mod layout;
 mod mapping;
 mod provider;
-mod yaml;
-
-use std::path::Path;
+pub(super) mod yaml;
 
 use crate::{
-    error::ImporterResult,
+    error::{ImporterError, ImporterResult},
     model::{
-        config::{global::GlobalConfig, provider::ProviderConfig},
+        config::{global::GlobalConfig, output::OutputConfig, provider::ProviderConfig},
         mapping::field_mapping::FieldMapping,
     },
     runtime::cli::Cli,
@@ -35,6 +33,7 @@ pub struct LoadedConfig {
     pub provider: ProviderConfig,
     /// 字段映射配置（用于源数据列到标准字段的映射）。
     pub mapping: FieldMapping,
+    pub output: OutputConfig,
 }
 
 /// 按约定优先级加载全局/供应商/映射配置。
@@ -61,23 +60,57 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
     let (mut provider_config, provider_config_path) =
         provider::load_provider_config(&cli.config, &normalized_provider, &global_config)?;
     provider_config.merge_with_global(&global_config);
+    let output = provider_config.output.resolve(&global_config.output);
+    output.validate()?;
+    if let Some(ref currency) = provider_config.default_currency
+        && crate::utils::currency::try_normalize(currency).is_none()
+    {
+        return Err(ImporterError::Config(format!(
+            "invalid default.currency '{currency}'"
+        )));
+    }
+    if !provider_config.inventory_seed_files.is_empty()
+        && output
+            .booking_method
+            .as_ref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("FIFO"))
+    {
+        return Err(ImporterError::Config(
+            "inventory_seed_files requires output.booking_method FIFO".into(),
+        ));
+    }
+    let opts = &provider_config.tabular_options;
+    if !opts.delimiter.is_ascii()
+        || !opts.quote.is_ascii()
+        || opts.delimiter == opts.quote
+        || opts.comment.is_some_and(|ch| !ch.is_ascii())
+    {
+        return Err(ImporterError::Config("tabular_options delimiter and quote must be distinct ASCII characters, comment must be ASCII".into()));
+    }
+    for rule in global_config
+        .global_rules
+        .iter()
+        .chain(provider_config.rules.iter())
+    {
+        if rule.conditions.is_empty()
+            || rule
+                .conditions
+                .iter()
+                .any(|c| c.field_names().iter().all(|f| f.trim().is_empty()))
+        {
+            return Err(ImporterError::Config(format!(
+                "rule {:?} requires a condition with field or fields",
+                rule.name
+            )));
+        }
+    }
 
-    inventory::resolve_inventory_seed_paths(
-        &mut provider_config,
-        provider_config_path
-            .as_deref()
-            .or(global_config_path.as_deref())
-            .or(Some(cli.config.as_path()))
-            .unwrap_or_else(|| Path::new(".")),
-    );
-
-    // 映射文件相对路径按“供应商/全局/命令行”路径就近解析。
     let mapping_base_path = provider_config_path
         .as_deref()
         .or(global_config_path.as_deref())
-        .or(Some(cli.config.as_path()))
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or(cli.config.as_path());
 
+    inventory::resolve_inventory_seed_paths(&mut provider_config, mapping_base_path);
     let field_mapping = mapping::load_field_mapping(
         cli.mapping.as_deref(),
         &provider_config,
@@ -86,6 +119,7 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
     )?;
 
     Ok(LoadedConfig {
+        output,
         global: global_config,
         provider: provider_config,
         mapping: field_mapping,

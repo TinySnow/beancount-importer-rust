@@ -10,7 +10,8 @@
 
 use std::collections::HashMap;
 
-use log::{info, trace, warn};
+use log::{info, warn};
+use regex::Regex;
 
 use crate::{
     error::{ImporterError, ImporterResult},
@@ -24,6 +25,19 @@ mod record_mapper;
 pub(crate) use normalize::normalize_cell_value;
 
 use crate::runtime::reader::tabular::{TabularRecordReader, table::TabularData};
+
+// Column offsets and extraction expressions are fixed for the entire statement.
+struct Fields<'a> {
+    split: Option<(&'static str, &'static str)>,
+    columns: &'a HashMap<&'a str, usize>,
+    patterns: &'a HashMap<&'a str, Regex>,
+    cells: &'a [String],
+}
+impl Fields<'_> {
+    fn get(&self, name: &str) -> Option<&String> {
+        self.cells.get(*self.columns.get(name)?)
+    }
+}
 
 impl TabularRecordReader {
     /// 将表格数据映射为标准 `RawRecord` 列表。
@@ -42,12 +56,100 @@ impl TabularRecordReader {
         table: TabularData,
         mapping: Option<&FieldMapping>,
     ) -> ImporterResult<Vec<RawRecord>> {
-        if let Some(mapping) = mapping {
-            self.validate_mapping(mapping, &table.headers);
+        let mut columns = HashMap::with_capacity(table.headers.len());
+        let mut duplicates = std::collections::HashSet::new();
+        for (i, name) in table.headers.iter().enumerate() {
+            if !name.is_empty() && columns.insert(name.as_str(), i).is_some() {
+                duplicates.insert(name.as_str());
+            }
         }
-
-        let expected_columns = table.headers.len();
-        let mut records = Vec::new();
+        for name in duplicates {
+            let referenced = mapping.is_none_or(|m| {
+                Self::mapped_specs(m)
+                    .into_iter()
+                    .any(|(_, spec)| spec.is_some_and(|field| field.column_name() == name))
+                    || m.extra_fields.iter().any(|(key, source)| {
+                        source == name || (key == name && !columns.contains_key(source.as_str()))
+                    })
+            });
+            if referenced {
+                return Err(ImporterError::Config(format!(
+                    "duplicate column '{name}' is referenced by the mapping, use unique headers"
+                )));
+            }
+            // Never let a duplicate value leak back through implicit fallbacks.
+            columns.remove(name);
+            warn!("stage=map ignoring duplicate unmapped column '{name}'");
+        }
+        let split = Self::find_split_columns(&columns);
+        let mut patterns = HashMap::new();
+        if let Some(mapping) = mapping {
+            if mapping.income_amount.is_some() != mapping.expense_amount.is_some()
+                || (mapping.income_amount.is_some() && mapping.amount.is_some())
+            {
+                return Err(ImporterError::Config(
+                    "use amount or both income_amount and expense_amount".into(),
+                ));
+            }
+            for (key, spec) in Self::mapped_specs(mapping) {
+                let Some(spec) = spec else { continue };
+                let col = spec.column_name();
+                if !columns.contains_key(col) && spec.default_value().is_none() {
+                    let msg = format!(
+                        "mapping field={key} missing column '{col}', check header and skip_header_lines"
+                    );
+                    if self.strict_mode || matches!(key, "income_amount" | "expense_amount") {
+                        return Err(ImporterError::Config(msg));
+                    }
+                    warn!("{msg}");
+                }
+                if !matches!(spec.transformer(), None | Some("abs" | "negate")) {
+                    return Err(ImporterError::Config(format!(
+                        "field={key} invalid transform, expected abs or negate"
+                    )));
+                }
+                if let Some(pattern) = spec.regex_extract_pattern() {
+                    let re = Regex::new(pattern).map_err(|e| {
+                        ImporterError::Config(format!(
+                            "field={key} column={col} invalid regex_extract: {e}"
+                        ))
+                    })?;
+                    patterns.insert(pattern, re);
+                }
+            }
+        }
+        let expected_columns = if self.has_header {
+            table.headers.len()
+        } else {
+            table
+                .rows
+                .iter()
+                .find(|r| !Self::is_blank_row(&r.cells))
+                .map_or(0, |r| r.cells.len())
+        };
+        if !self.has_header && expected_columns > table.headers.len() {
+            return Err(ImporterError::Config(
+                "too many positional columns (max 256)".into(),
+            ));
+        }
+        if !self.has_header
+            && let Some(mapping) = mapping
+        {
+            for (_, spec) in Self::mapped_specs(mapping) {
+                if let Some(spec) = spec
+                    && columns
+                        .get(spec.column_name())
+                        .is_some_and(|&index| index >= expected_columns)
+                    && spec.default_value().is_none()
+                {
+                    return Err(ImporterError::Config(format!(
+                        "positional column {} exceeds row width {expected_columns}",
+                        spec.column_name()
+                    )));
+                }
+            }
+        }
+        let mut records = Vec::with_capacity(table.rows.len());
         let mut mapping_errors = 0usize;
 
         for mut row in table.rows {
@@ -85,17 +187,26 @@ impl TabularRecordReader {
                         ),
                     });
                 }
+                mapping_errors += 1;
+                continue;
             }
 
-            let field_map = table
-                .headers
-                .iter()
-                .zip(row.cells.iter())
-                .map(|(header, value)| (header.clone(), normalize_cell_value(value)))
-                .collect::<HashMap<_, _>>();
-
-            match self.map_to_raw_record(&field_map, mapping) {
-                Ok(record) => records.push(record),
+            for value in &mut row.cells {
+                if value.starts_with('=') {
+                    *value = normalize_cell_value(value);
+                }
+            }
+            let fields = Fields {
+                split,
+                columns: &columns,
+                patterns: &patterns,
+                cells: &row.cells,
+            };
+            match self.map_to_raw_record(&fields, mapping) {
+                Ok(mut record) => {
+                    record.source_line = row.line_no;
+                    records.push(record);
+                }
                 Err(error) => {
                     mapping_errors += 1;
                     warn!("Line {}: mapping error - {}", row.line_no, error);
@@ -118,6 +229,11 @@ impl TabularRecordReader {
             total_errors
         );
 
+        if records.is_empty() {
+            return Err(ImporterError::Config(format!(
+                "stage=map no usable rows, failed={total_errors}, check header and skip_header_lines"
+            )));
+        }
         Ok(records)
     }
 
@@ -142,22 +258,5 @@ impl TabularRecordReader {
         first_non_empty.contains("合计")
             || first_non_empty.eq_ignore_ascii_case("total")
             || first_non_empty.eq_ignore_ascii_case("subtotal")
-    }
-
-    /// 校验 mapping 中引用的列名是否存在于表头。
-    fn validate_mapping(&self, mapping: &FieldMapping, headers: &[String]) {
-        for (name, spec) in Self::mapped_specs(mapping) {
-            if let Some(spec) = spec {
-                let column = spec.column_name();
-                if headers.iter().any(|header| header == column) {
-                    trace!("Mapping '{}' -> '{}'", name, column);
-                } else {
-                    warn!(
-                        "Mapping field '{}' references column '{}' that is not in source headers",
-                        name, column
-                    );
-                }
-            }
-        }
     }
 }

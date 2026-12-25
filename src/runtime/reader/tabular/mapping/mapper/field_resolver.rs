@@ -3,10 +3,10 @@
 //! 本模块提供从字段映射中解析日期、数值、文本的通用方法，
 //! 供 record_mapper 和 fallback 逻辑复用。
 
-use std::collections::HashMap;
+use super::Fields;
 
 use chrono::{NaiveDate, NaiveDateTime};
-use regex::Regex;
+
 use rust_decimal::Decimal;
 
 use crate::{
@@ -21,62 +21,65 @@ impl TabularRecordReader {
     /// 从候选键中取第一个非空文本值。
     pub(super) fn first_non_empty_text(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         keys: &[&str],
     ) -> Option<String> {
         keys.iter().find_map(|key| {
-            self.non_empty_value(fields.get(*key).map(String::as_str))
+            self.non_empty_value(fields.get(key).map(String::as_str))
                 .map(str::to_string)
         })
     }
 
-    /// 从候选键中取第一个可解析的非空金额值（绝对值）。
-    pub(super) fn first_non_empty_decimal(
-        &self,
-        fields: &HashMap<String, String>,
-        keys: &[&str],
-    ) -> Option<Decimal> {
-        keys.iter().find_map(|key| {
-            let value = self.non_empty_value(fields.get(*key).map(String::as_str))?;
-            parse_decimal_with_transform(value, Some("abs"))
-        })
-    }
-
-    /// 映射日期字段，按配置格式逐个尝试解析。
+    /// Keep execution time when present.
     pub(super) fn map_date(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         spec: Option<&FieldSpec>,
         formats: &[String],
-    ) -> ImporterResult<Option<NaiveDate>> {
+    ) -> ImporterResult<Option<(NaiveDate, Option<chrono::NaiveTime>)>> {
         let Some(spec) = spec else {
             return Ok(None);
         };
 
-        Ok(self
-            .resolve_text_field(fields, spec)?
-            .and_then(|value| self.parse_date(&value, formats)))
+        let Some(value) = self.resolve_text_field(fields, spec)? else {
+            return Ok(None);
+        };
+        let date = self.parse_date(&value, formats);
+        if self.strict_mode && date.is_none() {
+            return Err(ImporterError::Conversion(format!(
+                "invalid date in column '{}'",
+                spec.column_name()
+            )));
+        }
+        Ok(date)
     }
 
     /// 映射数值字段，并应用可选 transform。
     pub(super) fn map_decimal(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         spec: Option<&FieldSpec>,
     ) -> ImporterResult<Option<Decimal>> {
         let Some(spec) = spec else {
             return Ok(None);
         };
 
-        Ok(self
-            .resolve_text_field(fields, spec)?
-            .and_then(|value| parse_decimal_with_transform(&value, spec.transformer())))
+        self.resolve_text_field(fields, spec)?
+            .map(|value| {
+                parse_decimal_with_transform(&value, spec.transformer()).ok_or_else(|| {
+                    ImporterError::Conversion(format!(
+                        "invalid decimal in column '{}'",
+                        spec.column_name()
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// 映射文本字段。
     pub(super) fn map_text(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         spec: Option<&FieldSpec>,
     ) -> ImporterResult<Option<String>> {
         let Some(spec) = spec else {
@@ -89,7 +92,7 @@ impl TabularRecordReader {
     /// 解析一个文本字段，支持默认值和 regex_extract。
     pub(super) fn resolve_text_field(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         spec: &FieldSpec,
     ) -> ImporterResult<Option<String>> {
         let base_value = fields
@@ -104,24 +107,11 @@ impl TabularRecordReader {
             return Ok(None);
         };
 
-        self.apply_regex_extract(spec, base_value)
-    }
-
-    /// 若配置了 `regex_extract`，则按正则提取字段值。
-    fn apply_regex_extract(&self, spec: &FieldSpec, value: &str) -> ImporterResult<Option<String>> {
         let Some(pattern) = spec.regex_extract_pattern() else {
-            return Ok(Some(value.to_string()));
+            return Ok(Some(base_value.to_owned()));
         };
-
-        let regex = Regex::new(pattern).map_err(|error| {
-            ImporterError::Config(format!(
-                "Invalid regex_extract '{}' for column '{}': {}",
-                pattern,
-                spec.column_name(),
-                error
-            ))
-        })?;
-
+        let regex = &fields.patterns[pattern];
+        let value = base_value;
         let captures = match regex.captures(value) {
             Some(captures) => captures,
             None => return Ok(None),
@@ -155,20 +145,12 @@ impl TabularRecordReader {
     /// 1. 用户配置格式；
     /// 2. 内置常见格式；
     /// 3. Excel 序列日期。
-    pub(super) fn parse_date(&self, value: &str, formats: &[String]) -> Option<NaiveDate> {
-        let trimmed = value.trim();
-
-        for format in formats {
-            if let Ok(date_time) = NaiveDateTime::parse_from_str(trimmed, format) {
-                return Some(date_time.date());
-            }
-
-            if let Ok(date) = NaiveDate::parse_from_str(trimmed, format) {
-                return Some(date);
-            }
-        }
-
-        const COMMON_DATE_FORMATS: [&str; 7] = [
+    pub(super) fn parse_date(
+        &self,
+        value: &str,
+        formats: &[String],
+    ) -> Option<(NaiveDate, Option<chrono::NaiveTime>)> {
+        let common = [
             "%Y%m%d",
             "%Y-%m-%d",
             "%Y/%m/%d",
@@ -177,16 +159,17 @@ impl TabularRecordReader {
             "%Y/%m/%d %H:%M:%S",
             "%Y-%m-%d %H:%M",
         ];
-        for format in COMMON_DATE_FORMATS {
-            if let Ok(date_time) = NaiveDateTime::parse_from_str(trimmed, format) {
-                return Some(date_time.date());
+        for format in formats.iter().map(String::as_str).chain(common) {
+            if format.contains(['H', 'I', 'T', 'R', 'r', 'X', '+', 's'])
+                && let Ok(dt) = NaiveDateTime::parse_from_str(value, format)
+            {
+                return Some((dt.date(), Some(dt.time())));
             }
-
-            if let Ok(date) = NaiveDate::parse_from_str(trimmed, format) {
-                return Some(date);
+            if let Ok(date) = NaiveDate::parse_from_str(value, format) {
+                return Some((date, None));
             }
         }
-
-        parse_excel_serial_date(trimmed)
+        parse_excel_serial_date(value)
+            .map(|d| (d, crate::utils::time::parse_excel_serial_time(value)))
     }
 }

@@ -6,8 +6,10 @@
 use crate::{
     error::{ImporterError, ImporterResult},
     model::{
-        config::provider::ProviderConfig, data::raw_record::RawRecord,
-        rule::rule_engine::RuleEngine, transaction::Transaction,
+        config::provider::ProviderConfig,
+        data::raw_record::{CashflowDirection, RawRecord},
+        rule::rule_engine::RuleEngine,
+        transaction::Transaction,
     },
     providers::shared::{append_extra_metadata, append_order_id, apply_match_result},
     utils::currency::normalize_cash_currency,
@@ -49,6 +51,7 @@ pub(crate) fn transform_cashflow_record(
         payee,
         narration,
         transaction_type,
+        split_direction,
         reference,
         extra,
         ..
@@ -66,13 +69,16 @@ pub(crate) fn transform_cashflow_record(
         .or(narration)
         .unwrap_or_else(|| "Unknown transaction".to_string());
 
-    // 优先使用结构化字段 `transaction_type`，其次读取原始扩展字段 `extra.type`。
-    let direction = transaction_type
-        .as_deref()
-        .map(str::to_string)
-        .or_else(|| extra.get("type").cloned());
-
-    let is_expense = infer_is_expense(direction.as_deref(), amount);
+    let is_expense = match split_direction {
+        Some(CashflowDirection::Income) => false,
+        Some(CashflowDirection::Expense) => true,
+        None => infer_is_expense(
+            transaction_type
+                .as_deref()
+                .or_else(|| extra.get("type").map(String::as_str)),
+            amount,
+        ),
+    };
 
     let mut tx = Transaction::new(date, narration);
 

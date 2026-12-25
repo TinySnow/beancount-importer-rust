@@ -125,9 +125,9 @@ pub struct Cli {
 
     /// 批量导入模式（YAML 配置文件路径）。
     ///
-    /// 指定后忽略 --provider/--source，从 batch 文件中读取多个导入任务并依次执行。
+    /// 从 batch 文件中读取任务。不能同时传入单次任务参数。
     /// 适用于月度多 provider 批量导入场景。
-    #[arg(short, long, verbatim_doc_comment)]
+    #[arg(short, long, conflicts_with_all=["provider","source","config","mapping","global_config","output"], verbatim_doc_comment)]
     pub batch: Option<PathBuf>,
 }
 

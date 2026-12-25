@@ -3,6 +3,8 @@
 # 交易日期、出账金额、入账金额、余额、交易摘要、对方账号、对方户名、对方开户行、转账用途
 
 date: "交易日期"
+income_amount: "入账金额"
+expense_amount: "出账金额"
 payee: "对方户名"
 narration: "交易摘要"
 

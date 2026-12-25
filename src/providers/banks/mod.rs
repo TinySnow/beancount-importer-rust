@@ -26,9 +26,27 @@
 //! assert_eq!(names, vec!["ccb", "icbc", "dzccb"]);
 //! ```
 
-pub mod ccb;
-pub mod dzccb;
-pub mod icbc;
+cashflow_provider!(
+    ccb,
+    CcbProvider,
+    "建设银行",
+    "CCB statement importer",
+    "Assets:CCB"
+);
+cashflow_provider!(
+    dzccb,
+    DzccbProvider,
+    "达州银行",
+    "DaZhou City Commercial Bank statement importer",
+    "Assets:DZCCB"
+);
+cashflow_provider!(
+    icbc,
+    IcbcProvider,
+    "工商银行",
+    "ICBC statement importer",
+    "Assets:ICBC"
+);
 
 use std::sync::Arc;
 

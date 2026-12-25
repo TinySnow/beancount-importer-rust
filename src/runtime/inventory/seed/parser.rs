@@ -6,11 +6,9 @@
 //! - 过账行的账户、数量、商品；
 //! - 可选的成本表达式 `{number currency[, date][, "label"]}`。
 
-use std::str::FromStr;
-
-use once_cell::sync::Lazy;
 use regex::Regex;
 use rust_decimal::Decimal;
+use std::sync::LazyLock as Lazy;
 
 use crate::model::account::cost::Cost;
 
@@ -40,26 +38,21 @@ pub(super) fn parse_seed_transaction_date(line: &str) -> Option<chrono::NaiveDat
 }
 
 /// 解析 seed 文件中的过账行，可选解析成本表达式。
-///
-/// `fallback_date` 用于在成本表达式未显式提供日期时回填成本日期。
-pub(super) fn parse_seed_posting_line(
-    line: &str,
-    fallback_date: Option<chrono::NaiveDate>,
-) -> Option<ParsedSeedPosting> {
+pub(super) fn parse_seed_posting_line(line: &str) -> Option<ParsedSeedPosting> {
     static POSTING_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
-            r#"^\s{2}(?:[*!]\s+)?(?P<account>\S+)\s+(?P<number>[+-]?\d+(?:\.\d+)?)\s+(?P<commodity>[A-Za-z0-9_.-]+)(?:\s+\{(?P<cost>[^}]*)\})?"#,
+            r#"^\s{2,}(?:[*!]\s+)?(?P<account>[^\s:]+:\S+)\s+(?P<number>[+-]?\d+(?:\.\d+)?)\s+(?P<commodity>[A-Za-z0-9_.-]+)(?:\s+\{(?P<cost>[^}]*)\})?"#,
         )
         .expect("valid posting regex")
     });
 
     let caps = POSTING_RE.captures(line)?;
     let account = caps.name("account")?.as_str().to_string();
-    let quantity = Decimal::from_str(caps.name("number")?.as_str()).ok()?;
+    let quantity = Decimal::from_str_exact(caps.name("number")?.as_str()).ok()?;
     let commodity = caps.name("commodity")?.as_str().to_string();
     let cost = caps
         .name("cost")
-        .and_then(|raw| parse_seed_cost(raw.as_str(), fallback_date));
+        .and_then(|raw| parse_seed_cost(raw.as_str()));
 
     Some(ParsedSeedPosting {
         account,
@@ -73,9 +66,9 @@ pub(super) fn parse_seed_posting_line(
 ///
 /// 解析规则：
 /// - `number` 与 `currency` 为必填；
-/// - `date` 可选，缺失时使用 `fallback_date`；
+/// - 缺省日期仅在买入时回填；
 /// - `label` 可选，格式为双引号字符串。
-fn parse_seed_cost(raw: &str, fallback_date: Option<chrono::NaiveDate>) -> Option<Cost> {
+fn parse_seed_cost(raw: &str) -> Option<Cost> {
     static COST_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
             r#"^\s*(?P<number>[+-]?\d+(?:\.\d+)?)\s+(?P<currency>[A-Za-z0-9_.-]+)(?:,\s*(?P<date>\d{4}-\d{2}-\d{2}))?(?:,\s*\"(?P<label>[^\"]*)\")?\s*$"#,
@@ -84,17 +77,12 @@ fn parse_seed_cost(raw: &str, fallback_date: Option<chrono::NaiveDate>) -> Optio
     });
 
     let caps = COST_RE.captures(raw.trim())?;
-    let number = Decimal::from_str(caps.name("number")?.as_str()).ok()?;
+    let number = Decimal::from_str_exact(caps.name("number")?.as_str()).ok()?;
     let currency = caps.name("currency")?.as_str().to_string();
     let mut cost = Cost::new(number, currency);
 
-    // 显式日期优先于 fallback 日期。
     if let Some(date_match) = caps.name("date") {
-        if let Ok(date) = chrono::NaiveDate::parse_from_str(date_match.as_str(), "%Y-%m-%d") {
-            cost.date = Some(date);
-        }
-    } else {
-        cost.date = fallback_date;
+        cost.date = Some(chrono::NaiveDate::parse_from_str(date_match.as_str(), "%Y-%m-%d").ok()?);
     }
 
     if let Some(label_match) = caps.name("label") {

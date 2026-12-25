@@ -130,20 +130,27 @@ impl BeancountWriter {
         transactions: &[Transaction],
         writer: &mut dyn Write,
     ) -> std::io::Result<()> {
+        self.config
+            .validate()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         if self.config.emit_open_directives {
             self.write_open_directives(transactions, writer)?;
         }
 
         self.write_commodity_directives(transactions, writer)?;
 
+        // A transaction is one logical write, including its separating newline.
+        let mut block = Vec::new();
         for (index, tx) in transactions.iter().enumerate() {
             // 交易之间留一个空行，保证与常见 Beancount 风格一致。
+            block.clear();
             if index > 0 {
-                writeln!(writer)?;
+                block.push(b'\n');
             }
-            self.write_transaction(tx, writer)?;
+            self.write_transaction(tx, &mut block)?;
+            writer.write_all(&block)?;
         }
 
-        Ok(())
+        writer.flush()
     }
 }

@@ -114,7 +114,7 @@ fn meta_value_to_date(value: &MetaValue) -> Option<chrono::NaiveDate> {
 /// 1. 常见纯日期格式；
 /// 2. 常见日期时间格式（取日期部分）；
 /// 3. 从混合字符串中提取前 8 位数字按 `YYYYMMDD` 兜底解析。
-fn parse_flexible_date(raw: &str) -> Option<chrono::NaiveDate> {
+pub(super) fn parse_flexible_date(raw: &str) -> Option<chrono::NaiveDate> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

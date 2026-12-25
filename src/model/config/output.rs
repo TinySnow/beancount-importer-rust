@@ -1,47 +1,41 @@
-//! 输出配置模型。
-//!
-//! 本模块定义写出 Beancount 文本时的格式与行为开关，并提供
-//! “供应商配置覆盖全局配置”的合并逻辑。
-//!
-//! # 合并语义
-//! `OutputConfig::merge_with` 采用“当前配置优先、全局配置兜底”的策略：
-//! - 当前值是默认值或空值时，才会继承另一份配置。
-//! - 当前值已显式设置时，保持不变。
-//!
-//! # 示例
-//! ```rust
-//! use beancount_importer_rust::model::config::output::OutputConfig;
-//!
-//! let mut provider_output = OutputConfig::default();
-//! provider_output.account_prefix = Some("Assets:Broker:Galaxy".to_string());
-//!
-//! let global_output = OutputConfig {
-//!     date_format: "%d/%m/%Y".to_string(),
-//!     decimal_places: 4,
-//!     account_prefix: Some("Assets:Global".to_string()),
-//!     emit_open_directives: true,
-//!     open_date: Some("2025-01-01".to_string()),
-//!     booking_method: Some("FIFO".to_string()),
-//! };
-//!
-//! provider_output.merge_with(&global_output);
-//! assert_eq!(provider_output.date_format, "%d/%m/%Y");
-//! assert_eq!(provider_output.decimal_places, 4);
-//! assert_eq!(
-//!     provider_output.account_prefix.as_deref(),
-//!     Some("Assets:Broker:Galaxy")
-//! );
-//! assert!(provider_output.emit_open_directives);
-//! assert_eq!(provider_output.open_date.as_deref(), Some("2025-01-01"));
-//! assert_eq!(provider_output.booking_method.as_deref(), Some("FIFO"));
-//! ```
-
-use log::trace;
+//! YAML overrides retain missing values until provider and global settings are combined.
+use crate::error::{ImporterError, ImporterResult};
 use serde::{Deserialize, Serialize};
 
-/// 输出格式配置。
-///
-/// 该结构体可在全局层和供应商层分别定义，最终通过合并得到生效值。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutputOverrides {
+    pub date_format: Option<String>,
+    pub decimal_places: Option<u32>,
+    pub account_prefix: Option<String>,
+    pub emit_open_directives: Option<bool>,
+    pub open_date: Option<String>,
+    pub booking_method: Option<String>,
+}
+
+impl OutputOverrides {
+    pub fn resolve(&self, global: &OutputConfig) -> OutputConfig {
+        OutputConfig {
+            date_format: self
+                .date_format
+                .clone()
+                .unwrap_or_else(|| global.date_format.clone()),
+            decimal_places: self.decimal_places.unwrap_or(global.decimal_places),
+            emit_open_directives: self
+                .emit_open_directives
+                .unwrap_or(global.emit_open_directives),
+            account_prefix: self
+                .account_prefix
+                .clone()
+                .or_else(|| global.account_prefix.clone()),
+            open_date: self.open_date.clone().or_else(|| global.open_date.clone()),
+            booking_method: self
+                .booking_method
+                .clone()
+                .or_else(|| global.booking_method.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputConfig {
     /// 交易写出时使用的日期格式。
@@ -98,38 +92,41 @@ impl Default for OutputConfig {
 }
 
 impl OutputConfig {
-    /// 与另一份输出配置合并（当前配置优先）。
-    ///
-    /// 当当前配置字段仍为默认值或空值时，从 `other` 继承。
-    /// 该方法通常用于“供应商配置 + 全局默认配置”的合并。
-    ///
-    /// # 参数
-    /// - `other`：通常为全局输出配置。
-    pub fn merge_with(&mut self, other: &OutputConfig) {
-        trace!("Merging output config with global defaults");
-
-        // `date_format` 和 `decimal_places` 通过“是否仍为默认值”判断是否覆盖。
-        if self.date_format == default_date_format() {
-            self.date_format = other.date_format.clone();
+    pub fn validate(&self) -> ImporterResult<()> {
+        if self.decimal_places > 28 {
+            return Err(ImporterError::Config(
+                "output.decimal_places must be 0..=28".into(),
+            ));
         }
-        if self.decimal_places == default_decimal_places() {
-            self.decimal_places = other.decimal_places;
+        use std::fmt::Write;
+        let format = self.date_format.trim().trim_matches(['\'', '"']);
+        if format.is_empty()
+            || format.contains(['\n', '\r'])
+            || write!(
+                String::new(),
+                "{}",
+                chrono::NaiveDate::default().format(format)
+            )
+            .is_err()
+        {
+            return Err(ImporterError::Config(
+                "invalid output.date_format for date without time, expected e.g. %Y-%m-%d".into(),
+            ));
         }
-        // 可选字段仅在当前未显式设置时继承。
-        if self.account_prefix.is_none() {
-            self.account_prefix = other.account_prefix.clone();
+        if let Some(ref date) = self.open_date {
+            chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").map_err(|_| {
+                ImporterError::Config("invalid output.open_date, expected YYYY-MM-DD".into())
+            })?;
         }
-        // 布尔开关采用“已有 true 不回退”的策略。
-        if !self.emit_open_directives {
-            self.emit_open_directives = other.emit_open_directives;
+        if let Some(ref method) = self.booking_method
+            && !["FIFO", "STRICT", "LIFO", "AVERAGE", "NONE"]
+                .iter()
+                .any(|m| method.eq_ignore_ascii_case(m))
+        {
+            return Err(ImporterError::Config(format!(
+                "invalid output.booking_method '{method}', expected FIFO, STRICT, LIFO, AVERAGE or NONE"
+            )));
         }
-        if self.open_date.is_none() {
-            self.open_date = other.open_date.clone();
-        }
-        if self.booking_method.is_none() {
-            self.booking_method = other.booking_method.clone();
-        }
-
-        trace!("Merged output config: {:?}", self);
+        Ok(())
     }
 }

@@ -82,6 +82,7 @@ impl TabularRecordReader {
             ))
         })?;
 
+        let row_offset = range.start().map_or(0, |(row, _)| row as usize);
         let raw_rows = range
             .rows()
             .map(|row| {
@@ -107,7 +108,9 @@ impl TabularRecordReader {
 
         let (headers, rows) = if self.has_header {
             // XLSX 常见“前几行是说明文字”的情况：根据映射配置自动选择最像表头的那一行。
-            let header_row_offset = self.select_xlsx_header_row(&raw_rows, mapping);
+            let header_row_offset = self.select_xlsx_header_row(&raw_rows, mapping).ok_or_else(||
+                ImporterError::Config(format!("no matching header in worksheet '{sheet_name}', check mapping and skip_header_lines={}",self.skip_lines))
+            )?;
             let headers = raw_rows
                 .get(header_row_offset)
                 .cloned()
@@ -128,7 +131,7 @@ impl TabularRecordReader {
                 .skip(header_row_offset + 1)
                 .enumerate()
                 .map(|(index, cells)| RowData {
-                    line_no: index + self.skip_lines + header_row_offset + 2,
+                    line_no: index + row_offset + self.skip_lines + header_row_offset + 2,
                     cells,
                 })
                 .collect::<Vec<_>>();
@@ -141,7 +144,7 @@ impl TabularRecordReader {
                 .into_iter()
                 .enumerate()
                 .map(|(index, cells)| RowData {
-                    line_no: index + self.skip_lines + 1,
+                    line_no: index + row_offset + self.skip_lines + 1,
                     cells,
                 })
                 .collect::<Vec<_>>();
@@ -163,23 +166,23 @@ impl TabularRecordReader {
         &self,
         rows: &[Vec<String>],
         mapping: Option<&FieldMapping>,
-    ) -> usize {
+    ) -> Option<usize> {
         let Some(mapping) = mapping else {
-            return 0;
+            return Some(0);
         };
-
-        let (best_index, best_score) = rows
-            .iter()
+        if mapping.extra_fields.is_empty()
+            && Self::mapped_specs(mapping)
+                .iter()
+                .all(|(_, spec)| spec.is_none())
+        {
+            return Some(0);
+        }
+        rows.iter()
             .enumerate()
             .map(|(index, row)| (index, self.xlsx_header_match_score(mapping, row)))
-            .max_by_key(|(_, score)| *score)
-            .unwrap_or((0, 0));
-
-        if best_score == 0 {
-            warn!("Unable to auto-detect XLSX header row by mapping, fallback to first row");
-        }
-
-        best_index
+            .filter(|(_, score)| *score > 0)
+            .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))
+            .map(|(index, _)| index)
     }
 
     /// 计算某一行作为 XLSX 表头时与映射配置的匹配分数。
@@ -285,9 +288,9 @@ mod tests {
 
     #[test]
     fn fraction_float_keeps_decimal() {
-        let cell = Data::Float(3.14);
+        let cell = Data::Float(3.25);
         let result = TabularRecordReader::normalize_spreadsheet_cell(&cell);
-        assert_eq!(result, "3.14");
+        assert_eq!(result, "3.25");
     }
 
     #[test]

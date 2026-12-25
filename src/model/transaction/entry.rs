@@ -47,6 +47,9 @@ use std::collections::HashMap;
 /// 该类型采用 builder 风格 API，便于在解析或规则映射阶段逐步构建对象。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
+    /// Statement fees used for profit calculations. Output metadata is untrusted.
+    #[serde(skip)]
+    pub(crate) trade_fees: rust_decimal::Decimal,
     /// 交易日期（`YYYY-MM-DD`）。
     pub date: NaiveDate,
     /// 交易标记（`*` 已确认，`!` 待确认）。
@@ -102,6 +105,7 @@ impl Transaction {
     pub fn new(date: NaiveDate, narration: impl Into<String>) -> Self {
         Self {
             date,
+            trade_fees: rust_decimal::Decimal::ZERO,
             flag: default_flag(),
             payee: None,
             narration: narration.into(),

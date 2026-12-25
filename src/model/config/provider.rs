@@ -39,12 +39,11 @@
 //! assert_eq!(provider.default_currency.as_deref(), Some("USD"));
 //! ```
 
-use log::trace;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
     config::{
-        defaults::CommonDefaultsConfig, global::GlobalConfig, output::OutputConfig,
+        defaults::CommonDefaultsConfig, global::GlobalConfig, output::OutputOverrides,
         tabular_options::TabularOptions,
     },
     rule::Rule,
@@ -163,7 +162,7 @@ pub struct ProviderConfig {
 
     /// 输出格式覆盖项。
     #[serde(default)]
-    pub output: OutputConfig,
+    pub output: OutputOverrides,
 
     /// 文件开头需要跳过的非数据行数。
     ///
@@ -207,7 +206,7 @@ impl Default for ProviderConfig {
             inventory_seed_exclude_dirs: default_seed_exclude_dirs(),
             tabular_options: TabularOptions::default(),
             rules: Vec::new(),
-            output: OutputConfig::default(),
+            output: OutputOverrides::default(),
             skip_header_lines: 0,
             has_header_row: true,
         }
@@ -232,7 +231,7 @@ impl ProviderConfig {
     /// 合并全局配置（供应商配置优先）。
     ///
     /// 仅当供应商字段未设置时，才继承 `global` 的默认值。
-    /// 输出配置通过 [`OutputConfig::merge_with`] 执行同样策略。
+    /// 输出覆盖值独立交由 OutputOverrides::resolve 处理。
     ///
     /// # 参数
     /// - `global`：全局默认配置。
@@ -268,10 +267,6 @@ impl ProviderConfig {
         if self.default_currency.is_none() {
             self.default_currency = Some(global.default_currency.clone());
         }
-
-        self.output.merge_with(&global.output);
-
-        trace!("Merged provider output config: {:?}", self.output);
     }
 
     /// 获取证券场景有效现金账户。

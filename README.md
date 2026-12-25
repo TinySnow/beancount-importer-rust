@@ -259,7 +259,7 @@ imports:
 ./beancount-importer-rust --batch batch-2026-06.yml
 ```
 
-所有相对路径基于 batch 文件所在目录解析。
+任务中显式填写的相对路径基于 batch 文件所在目录解析。命令行 `--strict` 对所有任务生效。每个输出文件独立提交，同一批次禁止重复目标。遇到失败时请查看[写出和故障定位](CONFIGURATION.md#写出和故障定位)。
 
 ## 证券专项
 

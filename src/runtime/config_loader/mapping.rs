@@ -38,6 +38,11 @@ pub(super) fn load_field_mapping(
     if let Some(mapping_file) = &provider_config.mapping_file {
         let configured_path = PathBuf::from(mapping_file);
         candidate_paths.extend(resolve_candidate_paths(&configured_path, config_base_path));
+        if !candidate_paths.iter().any(|path| path.exists()) {
+            log::warn!(
+                "stage=config mapping_file={mapping_file} missing, using fallback for provider={provider_name}"
+            );
+        }
     }
 
     for candidate in provider_mapping_fallback_paths(provider_name) {

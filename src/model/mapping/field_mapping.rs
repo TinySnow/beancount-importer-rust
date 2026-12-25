@@ -42,6 +42,9 @@ use crate::model::mapping::field_spec::FieldSpec;
 /// 未声明的字段在读取时会保持 `None`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FieldMapping {
+    /// Amount columns are an exclusive pair, in the same currency.
+    pub income_amount: Option<FieldSpec>,
+    pub expense_amount: Option<FieldSpec>,
     /// 交易日期字段映射。
     pub date: Option<FieldSpec>,
     /// 交易金额字段映射。
@@ -133,6 +136,8 @@ impl FieldMapping {
         match field_name {
             "date" => self.date.as_ref(),
             "amount" => self.amount.as_ref(),
+            "income_amount" => self.income_amount.as_ref(),
+            "expense_amount" => self.expense_amount.as_ref(),
             "currency" => self.currency.as_ref(),
             "payee" => self.payee.as_ref(),
             "narration" => self.narration.as_ref(),

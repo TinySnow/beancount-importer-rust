@@ -75,100 +75,94 @@ use crate::model::{
     rule::{Rule, match_mode::MatchMode, match_result::MatchResult, matcher::Matcher},
 };
 
-/// 规则及其原始顺序下标。
-///
-/// `order` 用于在排序条件完全相同的情况下维持稳定顺序。
-#[derive(Clone, Copy)]
-struct IndexedRule<'a> {
-    /// 规则引用。
-    rule: &'a Rule,
-    /// 在原始配置中的顺序。
-    order: usize,
-}
+use super::condition_operator::ConditionOperator;
+use std::collections::HashMap;
 
-/// 规则引擎：先应用全局规则，再应用供应商规则。
+/// Only index a necessary predicate. OR and multi-field alternatives must
+/// still be evaluated in full. Stored positions encode all precedence rules.
 pub struct RuleEngine<'a> {
-    /// 已排序的供应商规则。
-    provider_rules: Vec<IndexedRule<'a>>,
-    /// 已排序的全局规则。
-    global_rules: Vec<IndexedRule<'a>>,
+    ordered: Vec<&'a Rule>,
+    exact: HashMap<&'a str, HashMap<&'a str, Vec<usize>>>,
+    general: Vec<usize>,
 }
 
 impl<'a> RuleEngine<'a> {
-    /// 构建规则引擎并预处理排序。
     pub fn new(provider_rules: &'a [Rule], global_config: &'a GlobalConfig) -> Self {
-        Self {
-            provider_rules: Self::prepare_rules(provider_rules),
-            global_rules: Self::prepare_rules(&global_config.global_rules),
+        let mut ordered = Vec::new();
+        for scope in [global_config.global_rules.as_slice(), provider_rules] {
+            let start = ordered.len();
+            ordered.extend(scope);
+            ordered[start..].sort_by_key(|r: &&Rule| (r.priority, r.specificity()));
         }
+        let mut engine = Self {
+            ordered,
+            exact: HashMap::new(),
+            general: Vec::new(),
+        };
+        for (i, rule) in engine.ordered.iter().enumerate() {
+            let predicate = rule.conditions.iter().find_map(|c| {
+                if let ConditionOperator::Equals(value) = &c.operator
+                    && (rule.match_mode == MatchMode::And || rule.conditions.len() == 1)
+                    && c.fields.is_none()
+                {
+                    Some((c.field.as_deref()?, value.as_str()))
+                } else {
+                    None
+                }
+            });
+            if let Some((field, value)) = predicate {
+                engine
+                    .exact
+                    .entry(field)
+                    .or_default()
+                    .entry(value)
+                    .or_default()
+                    .push(i);
+            } else {
+                engine.general.push(i);
+            }
+        }
+        engine
     }
 
-    /// 匹配一条记录并聚合所有命中动作。
     pub fn match_record(&self, record: &RawRecord) -> MatchResult {
+        let mut candidates = Vec::new();
+        for (field, buckets) in &self.exact {
+            if let Some(value) = Matcher::field_value(record, field)
+                && let Some(matches) = buckets.get(value.as_ref())
+            {
+                candidates.extend_from_slice(matches);
+            }
+        }
+        let selected = if candidates.is_empty() {
+            &self.general
+        } else {
+            candidates.extend_from_slice(&self.general);
+            candidates.sort_unstable();
+            &candidates
+        };
         let mut result = MatchResult::default();
-
-        for indexed in self.global_rules.iter().chain(self.provider_rules.iter()) {
-            let rule = indexed.rule;
-            let mut captures = Vec::new();
-            if self.rule_matches(rule, record, &mut captures) {
+        let mut captures = Vec::new();
+        for &index in selected {
+            let rule = self.ordered[index];
+            captures.clear();
+            let mut matches = |condition: &super::condition::Condition| {
+                Matcher::matches_with_captures(condition, record, &mut captures)
+            };
+            let hit = match rule.match_mode {
+                MatchMode::And => {
+                    !rule.conditions.is_empty() && rule.conditions.iter().all(&mut matches)
+                }
+                MatchMode::Or => rule.conditions.iter().any(matches),
+            };
+            if hit {
                 result.apply_action_with_captures(&rule.action, &captures);
-
                 if rule.terminal {
                     break;
                 }
             }
         }
-
         result
-    }
-
-    /// 对规则做稳定排序，确保匹配结果可预测。
-    fn prepare_rules(rules: &'a [Rule]) -> Vec<IndexedRule<'a>> {
-        let mut indexed_rules: Vec<_> = rules
-            .iter()
-            .enumerate()
-            .map(|(order, rule)| IndexedRule { rule, order })
-            .collect();
-
-        indexed_rules.sort_by(|a, b| {
-            a.rule
-                .priority
-                .cmp(&b.rule.priority)
-                .then(a.rule.specificity().cmp(&b.rule.specificity()))
-                .then(a.order.cmp(&b.order))
-        });
-
-        indexed_rules
-    }
-
-    /// 判断一条规则是否命中当前记录，并收集正则捕获组。
-    fn rule_matches(&self, rule: &Rule, record: &RawRecord, captures: &mut Vec<String>) -> bool {
-        if rule.conditions.is_empty() {
-            return false;
-        }
-
-        match rule.match_mode {
-            MatchMode::And => {
-                let mut cond_caps = Vec::new();
-                for cond in &rule.conditions {
-                    if !Matcher::matches_with_captures(cond, record, &mut cond_caps) {
-                        return false;
-                    }
-                }
-                captures.extend(cond_caps);
-                true
-            }
-            MatchMode::Or => {
-                for cond in &rule.conditions {
-                    let mut cond_caps = Vec::new();
-                    if Matcher::matches_with_captures(cond, record, &mut cond_caps) {
-                        captures.extend(cond_caps);
-                        return true;
-                    }
-                }
-                false
-            }
-        }
     }
 }
 
@@ -187,6 +181,55 @@ mod tests {
     use regex::Regex;
 
     use super::RuleEngine;
+
+    #[test]
+    fn index_matches_linear_scan_with_overrides_alternatives_and_terminal_rules() {
+        let rules: Vec<Rule> = serde_yaml::from_str(
+            r#"
+- conditions: [{field: payee, equals: cafe}]
+  action: {debit_account: 'Expenses:Cafe', tags: [exact]}
+- conditions: [{field: payee, contains: ca}]
+  action: {debit_account: 'Expenses:Other', tags: [general]}
+- conditions: [{field: payee, equals: cafe}, {field: status, equals: paid}]
+  action: {tags: [paid]}
+- conditions: [{field: amount, equals: '12'}, {field: status, equals: skip}]
+  match_mode: or
+  priority: 1
+  action: {ignore: true}
+  terminal: true
+- conditions: [{fields: [payee, status], equals: paid}]
+  priority: 2
+  action: {tags: [late]}
+"#,
+        )
+        .unwrap();
+        let global = GlobalConfig {
+            global_rules: vec![rules[0].clone()],
+            ..Default::default()
+        };
+        let engine = RuleEngine::new(&rules, &global);
+        let mut linear = RuleEngine::new(&rules, &global);
+        linear.exact.clear();
+        linear.general = (0..linear.ordered.len()).collect();
+        for payee in ["cafe", "cash", "paid", ""] {
+            for status in ["paid", "skip", ""] {
+                for amount in [dec!(12), dec!(20)] {
+                    let row = RawRecord {
+                        payee: Some(payee.to_owned()),
+                        status: Some(status.to_owned()),
+                        amount: Some(amount),
+                        ..Default::default()
+                    };
+                    let actual = engine.match_record(&row);
+                    let expected = linear.match_record(&row);
+                    assert_eq!(
+                        (actual.debit_account, actual.tags, actual.ignore),
+                        (expected.debit_account, expected.tags, expected.ignore)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn provider_rules_override_global_rules() {

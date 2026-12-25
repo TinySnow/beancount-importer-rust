@@ -34,18 +34,18 @@ use crate::utils::text::starts_with_ascii_letter;
 /// assert_eq!(normalize_cash_currency(None), "CNY");
 /// ```
 pub fn normalize_cash_currency(raw: Option<&str>) -> String {
-    let trimmed = raw.unwrap_or("CNY").trim();
-    if trimmed.is_empty() {
-        return "CNY".to_string();
-    }
+    raw.and_then(try_normalize).unwrap_or_else(|| "CNY".into())
+}
 
+pub(crate) fn try_normalize(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
     match trimmed {
-        "人民币" | "人民币元" | "RMB" | "CNY" => return "CNY".to_string(),
-        "美元" | "USD" => return "USD".to_string(),
-        "港币" | "港元" | "HKD" => return "HKD".to_string(),
-        "欧元" | "EUR" => return "EUR".to_string(),
-        "英镑" | "GBP" => return "GBP".to_string(),
-        "日元" | "JPY" => return "JPY".to_string(),
+        "人民币" | "人民币元" | "RMB" | "CNY" => return Some("CNY".to_string()),
+        "美元" | "USD" => return Some("USD".to_string()),
+        "港币" | "港元" | "HKD" => return Some("HKD".to_string()),
+        "欧元" | "EUR" => return Some("EUR".to_string()),
+        "英镑" | "GBP" => return Some("GBP".to_string()),
+        "日元" | "JPY" => return Some("JPY".to_string()),
         _ => {}
     }
 
@@ -55,10 +55,10 @@ pub fn normalize_cash_currency(raw: Option<&str>) -> String {
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
     {
-        return upper;
+        return Some(upper);
     }
 
-    "CNY".to_string()
+    None
 }
 
 #[cfg(test)]

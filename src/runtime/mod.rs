@@ -28,15 +28,16 @@ mod sorting;
 pub mod writer;
 
 use std::{
-    fs,
-    io::{self, Write},
+    collections::HashSet,
+    fs, io,
     path::{Path, PathBuf},
 };
 
-use log::{debug, info, warn};
+use log::info;
 use serde::Deserialize;
 
-use self::cli::Cli;
+use self::cli::{Cli, log_level::LogLevel};
+use crate::utils::init::init_logger;
 use crate::{
     error::{ImporterError, ImporterResult},
     model::rule::rule_engine::RuleEngine,
@@ -54,11 +55,10 @@ use crate::{
 #[derive(Debug, Deserialize)]
 struct BatchConfig {
     /// 任务列表
-    #[serde(default)]
     imports: Vec<BatchItem>,
     /// 全局日志级别覆盖（可选，等同于 --log-level）
     #[serde(default)]
-    log_level: Option<String>,
+    log_level: Option<LogLevel>,
     /// 全局严格模式覆盖（可选，等同于 --strict）
     #[serde(default)]
     strict: bool,
@@ -85,189 +85,317 @@ struct BatchItem {
     strict: Option<bool>,
 }
 
-/// 批量导入入口。
-///
-/// 读取 `batch.yml`，依次执行每个导入任务。
-/// 路径在 batch 文件所在目录下解析。
-pub fn run_batch(batch_path: &Path) -> ImporterResult<()> {
-    let batch_dir = batch_path.parent().unwrap_or_else(|| Path::new("."));
-    let content = fs::read_to_string(batch_path).map_err(|e| {
-        ImporterError::Io(e).with_context(format!(
-            "Failed to read batch file: {}",
-            batch_path.display()
-        ))
-    })?;
-    let batch: BatchConfig = serde_yaml::from_str(&content)
-        .map_err(|e| ImporterError::Yaml(e).with_context("Invalid batch YAML".to_string()))?;
+/// Both CLI and library use the same dispatch and validation.
+pub fn run(cli: Cli) -> ImporterResult<()> {
+    if let Some(batch) = &cli.batch {
+        if cli.source.is_some()
+            || cli.provider.is_some()
+            || cli.output.is_some()
+            || cli.mapping.is_some()
+            || cli.global_config.is_some()
+            || cli.config != Path::new("config.yml")
+        {
+            return Err(ImporterError::Config(
+                "--batch conflicts with single import arguments".into(),
+            ));
+        }
+        let level = (cli.verbose || cli.quiet || cli.log_level != LogLevel::Warn)
+            .then(|| cli.effective_log_level());
+        return batch_import(batch, cli.strict, level);
+    }
+    init_logger(cli.effective_log_level());
+    single(&cli, None)
+}
 
-    let batch_strict = batch.strict;
-    let total = batch.imports.len();
-    info!("Batch mode: {} import(s)", total);
+pub fn run_batch(path: &Path) -> ImporterResult<()> {
+    batch_import(path, false, None)
+}
 
-    // Batch 级 log_level 覆盖 CLI 默认值
-    let log_level = match batch.log_level.as_deref() {
-        Some("error") => crate::runtime::cli::log_level::LogLevel::Error,
-        Some("info") => crate::runtime::cli::log_level::LogLevel::Info,
-        Some("debug") => crate::runtime::cli::log_level::LogLevel::Debug,
-        Some("trace") => crate::runtime::cli::log_level::LogLevel::Trace,
-        _ => crate::runtime::cli::log_level::LogLevel::Warn,
+fn batch_import(
+    path: &Path,
+    force_strict: bool,
+    level: Option<log::LevelFilter>,
+) -> ImporterResult<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let resolve = |p: PathBuf| {
+        if let Ok(tail) = p.strip_prefix("~")
+            && let Some(home) = std::env::home_dir()
+        {
+            home.join(tail)
+        } else {
+            dir.join(p)
+        }
     };
-    crate::utils::init::init_logger(log_level.to_level_filter());
-
-    for (i, item) in batch.imports.iter().enumerate() {
-        info!(
-            "[{}/{}] provider={} source={}",
-            i + 1,
-            total,
-            item.provider,
-            item.source.display()
-        );
-
-        let resolve = |p: &Path| -> PathBuf {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                batch_dir.join(p)
-            }
-        };
-
-        let source = resolve(&item.source);
-
-        // config: 优先显式路径，否则默认 batch_dir/config.yml
+    let batch: BatchConfig = config_loader::yaml::load_yaml_file(path, "batch")?;
+    let log_level = batch.log_level.unwrap_or_default();
+    init_logger(level.unwrap_or_else(|| log_level.to_level_filter()));
+    if batch.imports.is_empty() {
+        return Err(ImporterError::Config(format!(
+            "batch={} imports must contain at least one task",
+            path.display()
+        )));
+    }
+    let mut inputs = HashSet::from([path.canonicalize()?]);
+    let mut outputs = HashSet::new();
+    let total = batch.imports.len();
+    let mut tasks = Vec::with_capacity(total);
+    for (index, item) in batch.imports.into_iter().enumerate() {
+        if ProviderRegistry::global().get(&item.provider).is_none() {
+            return Err(ImporterError::Config(format!(
+                "batch={} task={} unknown provider '{}'",
+                path.display(),
+                index + 1,
+                item.provider
+            )));
+        }
+        if let Some(ref file) = item.config
+            && !resolve(file.clone()).is_file()
+        {
+            return Err(ImporterError::Config(format!(
+                "batch={} task={} missing config {}",
+                path.display(),
+                index + 1,
+                file.display()
+            )));
+        }
+        let source = resolve(item.source);
+        inputs.insert(source.canonicalize().map_err(|err| {
+            ImporterError::Io(err)
+                .with_context(format!("stage=preflight source={}", source.display()))
+        })?);
+        let output = item.output.map(resolve);
+        if let Some(ref dest) = output
+            && !outputs.insert(output_path(dest)?)
+        {
+            return Err(ImporterError::Config(format!(
+                "duplicate batch output {}",
+                dest.display()
+            )));
+        }
         let config = item
             .config
-            .as_ref()
-            .map(|p| resolve(p))
-            .unwrap_or_else(|| batch_dir.join("config.yml"));
-
-        let global_config = item.global_config.as_ref().map(|p| resolve(p));
-        let mapping = item.mapping_file.as_ref().map(|p| resolve(p));
-        let output = item.output.as_ref().map(|p| resolve(p));
-        let strict = item.strict.unwrap_or(batch_strict);
-
-        let cli = Cli {
-            provider: Some(item.provider.clone()),
+            .map(resolve)
+            .unwrap_or_else(|| dir.join("config.yml"));
+        let global_config = item.global_config.map(resolve);
+        let mapping = item.mapping_file.map(resolve);
+        for file in [Some(&config), global_config.as_ref(), mapping.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if file.exists() {
+                inputs.insert(file.canonicalize()?);
+            }
+        }
+        let context = format!("batch={} task={}/{}", path.display(), index + 1, total);
+        let task = Cli {
+            provider: Some(item.provider),
             source: Some(source),
             config,
             global_config,
             mapping,
             output,
+            strict: force_strict || item.strict.unwrap_or(batch.strict),
             log_level,
             quiet: false,
             verbose: false,
-            strict,
             batch: None,
         };
-
-        if let Err(e) = run(cli) {
-            warn!("[{}/{}] {}: FAILED — {}", i + 1, total, item.provider, e);
-            return Err(e);
-        }
-        info!("[{}/{}] {}: OK", i + 1, total, item.provider);
+        // Preflight all YAML before any output is opened. Keep the validated
+        // config so a later task cannot accidentally reread a changed file.
+        let loaded =
+            load(&task).map_err(|error| error.with_context(format!("stage=config {context}")))?;
+        tasks.push((task, loaded, context));
     }
-
-    info!("Batch complete: {} import(s)", total);
+    if let Some(path) = outputs.intersection(&inputs).next() {
+        return Err(ImporterError::Config(format!(
+            "batch output overlaps input {}",
+            path.display()
+        )));
+    }
+    for (task, loaded, context) in tasks {
+        single(&task, Some(loaded)).map_err(|e| e.with_context(context))?;
+    }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 单次导入
-// ---------------------------------------------------------------------------
-///
-/// 该函数是整个导入流程的主入口，负责协调各个模块完成从源文件到 Beancount 格式的转换。
-///
-/// # 流程步骤
-/// 1. 加载 global/provider/mapping 配置
-/// 2. 调用供应商解析源记录
-/// 3. 转换为标准交易
-/// 4. 输出 Beancount 文本到文件或标准输出
-///
-/// # 参数
-/// - `cli`：命令行参数对象，包含供应商、源文件、配置文件等信息
-///
-/// # 返回值
-/// - `Ok(())`：导入流程成功完成
-/// - `Err(Error)`：导入流程失败，包含详细错误信息
-///
-/// # 错误处理
-/// - 配置加载失败
-/// - 供应商不存在或解析失败
-/// - 记录转换失败
-/// - 输出文件创建失败
-///
-/// # 日志输出
-/// - 启动和完成信息
-/// - 解析的记录数量
-/// - 生成的交易数量
-/// - 调试信息（供应商、文件路径等）
-pub fn run(cli: Cli) -> ImporterResult<()> {
-    // clap 的 required_unless_present 保证非 batch 模式下 provider 和 source 必有值
-    let provider_name = cli.provider.as_deref().unwrap_or("");
-    let source = cli.source.as_deref().unwrap_or(Path::new(""));
-
-    info!("Starting beancount-importer");
-    debug!("Provider: {}", provider_name);
-    debug!("Source file: {}", source.display());
-    debug!("Config file: {}", cli.config.display());
-
-    let registry = ProviderRegistry::global();
-    let provider = registry.get(provider_name).ok_or_else(|| {
-        ImporterError::ProviderNotFound(format!(
-            "Unknown provider '{}'. Available providers: {:?}",
-            provider_name,
-            registry.list_providers()
+fn output_path(path: &Path) -> ImporterResult<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        ImporterError::Config(format!(
+            "expected an output filename, got {}",
+            path.display()
         ))
     })?;
-
-    // 加载配置文件
-    let loaded = load(&cli)?;
-
-    // 输出使用的供应商信息
-    info!(
-        "Using provider: {} ({})",
-        provider.name(),
-        provider.description()
-    );
-
-    // 解析源文件记录
-    let raw_records = provider
-        .parse(source, &loaded.mapping, &loaded.provider, cli.strict)
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return Err(ImporterError::Config(format!(
+            "output={} must be a regular file, not a symlink or directory",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent
+        .canonicalize()
         .map_err(|e| {
-            e.with_context(format!("Failed to parse source file: {}", source.display()))
-        })?;
+            ImporterError::Io(e).with_context(format!("output directory {}", parent.display()))
+        })?
+        .join(name))
+}
 
-    // 输出解析的记录数量
-    info!("Parsed {} records", raw_records.len());
-
-    // 初始化规则引擎并转换记录
-    let rule_engine = RuleEngine::new(&loaded.provider.rules, &loaded.global);
-    let transactions = transform_records(
-        provider.as_ref(),
-        raw_records,
-        &rule_engine,
-        &loaded.provider,
-        cli.strict,
-    )?;
-
-    // 创建输出目标（文件或标准输出）
-    let writer = BeancountWriter::new(loaded.provider.output.clone());
-    let mut output: Box<dyn Write> = match cli.output {
-        Some(path) => {
-            info!("Writing output to file: {}", path.display());
-            Box::new(fs::File::create(&path).map_err(|e| {
-                ImporterError::Io(e)
-                    .with_context(format!("Failed to create output file: {}", path.display()))
-            })?)
-        }
-        None => {
-            debug!("Writing output to stdout");
-            Box::new(io::stdout())
-        }
+fn single(cli: &Cli, prepared: Option<config_loader::LoadedConfig>) -> ImporterResult<()> {
+    let name = cli
+        .provider
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ImporterError::Config("missing --provider".into()))?;
+    let source = cli
+        .source
+        .as_deref()
+        .filter(|s| !s.as_os_str().is_empty())
+        .ok_or_else(|| ImporterError::Config("missing --source".into()))?;
+    let context = format!("provider={name} source={}", source.display());
+    let registry = ProviderRegistry::global();
+    let provider = registry.get(name).ok_or_else(|| {
+        ImporterError::ProviderNotFound(format!(
+            "{name}, available: {}",
+            registry.list_providers().join(", ")
+        ))
+    })?;
+    if !source.is_file() {
+        return Err(ImporterError::Config(format!(
+            "stage=preflight {context} expected a readable input file"
+        )));
+    }
+    if cli.config.file_name() != Some(std::ffi::OsStr::new("config.yml")) && !cli.config.is_file() {
+        return Err(ImporterError::Config(format!(
+            "{context} missing --config {}",
+            cli.config.display()
+        )));
+    }
+    let loaded = match prepared {
+        Some(config) => config,
+        None => load(cli).map_err(|e| e.with_context(format!("stage=config {context}")))?,
     };
+    let output = cli.output.as_deref().map(output_path).transpose()?;
+    if let Some(ref dest) = output {
+        for input in [
+            Some(source),
+            Some(&cli.config),
+            cli.mapping.as_deref(),
+            cli.global_config.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(loaded.provider.inventory_seed_files.iter().map(Path::new))
+        {
+            if input.is_file() && input.canonicalize()? == *dest {
+                return Err(ImporterError::Config(format!(
+                    "{context} output={} overlaps input",
+                    dest.display()
+                )));
+            }
+        }
+    }
+    let process = |out: &mut dyn io::Write| -> ImporterResult<()> {
+        info!("stage=read {context} strict={}", cli.strict);
+        let records = provider
+            .parse(source, &loaded.mapping, &loaded.provider, cli.strict)
+            .map_err(|e| e.with_context("stage=read"))?;
+        let count = records.len();
+        let engine = RuleEngine::new(&loaded.provider.rules, &loaded.global);
+        let transactions = transform_records(
+            provider.as_ref(),
+            records,
+            &engine,
+            &loaded.provider,
+            cli.strict,
+            loaded.output.booking_method.as_deref(),
+        )?;
+        BeancountWriter::new(loaded.output)
+            .write(&transactions, out)
+            .map_err(|e| ImporterError::Io(e).with_context("stage=write"))?;
+        info!(
+            "stage=render {context} rows={count} transactions={}",
+            transactions.len()
+        );
+        Ok(())
+    };
+    match output {
+        Some(dest) => write_atomic(&dest, process)
+            .map_err(|e| e.with_context(format!("{context} output={}", dest.display()))),
+        None => process(&mut io::stdout().lock()).map_err(|e| e.with_context(context)),
+    }
+}
 
-    // 写入交易数据
-    writer.write(&transactions, &mut output)?;
-    info!("Successfully generated {} transactions", transactions.len());
+/// Exclusive creation also rejects concurrent writers. A failed run can only
+/// unlink its own staging file. Never truncate the last successful ledger.
+fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut dyn io::Write) -> ImporterResult<()>,
+) -> ImporterResult<()> {
+    let pending = path.with_added_extension("importing");
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&pending).map_err(|e| {
+        ImporterError::Io(e).with_context(format!(
+            "stage=reserve path={} check concurrent imports or abandoned staging file",
+            pending.display()
+        ))
+    })?;
+    let result = (|| {
+        if let Ok(metadata) = path.metadata() {
+            file.set_permissions(metadata.permissions())?;
+        }
+        write(&mut file)?;
+        file.sync_all()
+            .map_err(|e| ImporterError::Io(e).with_context("stage=sync"))?;
+        drop(file);
+        fs::rename(&pending, path).map_err(|e| ImporterError::Io(e).with_context("stage=commit"))
+    })();
+    if result.is_err()
+        && let Err(err) = fs::remove_file(&pending)
+    {
+        log::warn!("stage=cleanup path={} {err}", pending.display());
+    }
+    result
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn overlapping_writers_and_late_timeout_preserve_the_last_complete_file() {
+        let dir = std::env::temp_dir().join(format!("import-overlap-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("book.bean");
+        fs::write(&path, b"previous").unwrap();
+        let result = write_atomic(&path, |out| {
+            out.write_all(b"incomplete")?;
+            thread::scope(|scope| {
+                for _ in 0..16 {
+                    scope.spawn(|| {
+                        let error = write_atomic(&path, |_| Ok(())).unwrap_err();
+                        assert!(error.to_string().contains("stage=reserve"));
+                        assert_eq!(fs::read(&path).unwrap(), b"previous");
+                    });
+                }
+            });
+            Err(io::Error::from(io::ErrorKind::TimedOut).into())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        write_atomic(&path, |out| Ok(out.write_all(b"complete")?)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

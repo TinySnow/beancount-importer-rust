@@ -17,7 +17,8 @@ use clap::ValueEnum;
 /// 命令行可选的日志级别。
 ///
 /// 该枚举实现了 [`ValueEnum`]，可直接作为 `clap` 参数类型使用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     /// 只显示错误信息。
     Error,

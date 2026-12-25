@@ -31,15 +31,12 @@
 //! # Ok::<(), beancount_importer_rust::error::ImporterError>(())
 //! ```
 
-use std::path::Path;
-
 use crate::{
     error::ImporterResult,
-    interface::provider::{Provider, parse_tabular_source},
+    interface::provider::Provider,
     model::{
         config::provider::ProviderConfig, data::raw_record::RawRecord,
-        mapping::field_mapping::FieldMapping, rule::rule_engine::RuleEngine,
-        transaction::Transaction,
+        rule::rule_engine::RuleEngine, transaction::Transaction,
     },
     providers::shared::{SecurityTransformOptions, transform_security_record},
 };
@@ -67,16 +64,6 @@ impl Provider for FutuProvider {
 
     fn display_name(&self) -> &'static str {
         "富途"
-    }
-
-    fn parse(
-        &self,
-        path: &Path,
-        mapping: &FieldMapping,
-        config: &ProviderConfig,
-        strict_mode: bool,
-    ) -> ImporterResult<Vec<RawRecord>> {
-        parse_tabular_source(path, mapping, config, strict_mode)
     }
 
     /// 将一条富途原始记录转换为交易。

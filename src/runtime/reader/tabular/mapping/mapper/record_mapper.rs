@@ -1,19 +1,23 @@
 //! 单行字段到 `RawRecord` 的映射。
 //!
 //! 本模块负责把字段映射配置应用到单条表格行：
-//! - 14 个标准字段按映射规则读取；
+//! - 16 个标准字段按映射规则读取；
 //! - `extra_fields` 的兼容性映射；
 //! - 常见银行导出表头的兜底推断；
 //! - `payTime` / `type` 等扩展字段规范化。
 
-use std::collections::HashMap;
+use super::Fields;
+use crate::{error::ImporterError, utils::decimal::parse_decimal};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
     error::ImporterResult,
-    model::{data::raw_record::RawRecord, mapping::field_mapping::FieldMapping},
+    model::{
+        data::raw_record::{CashflowDirection, RawRecord},
+        mapping::field_mapping::FieldMapping,
+    },
     utils::time::normalize_time_text,
 };
 
@@ -25,22 +29,30 @@ impl TabularRecordReader {
     /// 当 `mapping` 缺失时，会把所有非空列直接写入 `record.extra`。
     pub(super) fn map_to_raw_record(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         mapping: Option<&FieldMapping>,
     ) -> ImporterResult<RawRecord> {
         let mut record = RawRecord::new();
 
         let Some(mapping) = mapping else {
-            for (key, value) in fields {
+            for (&key, &i) in fields.columns {
+                let Some(value) = fields.cells.get(i) else {
+                    continue;
+                };
                 if !value.is_empty() {
-                    record.extra.insert(key.clone(), value.clone());
+                    record.extra.insert(key.to_owned(), value.clone());
                 }
             }
             return Ok(record);
         };
 
         // 标准字段优先按显式映射读取。
-        record.date = self.map_date(fields, mapping.date.as_ref(), &mapping.date_formats)?;
+        if let Some((date, time)) =
+            self.map_date(fields, mapping.date.as_ref(), &mapping.date_formats)?
+        {
+            record.date = Some(date);
+            record.executed_at = time;
+        }
         record.amount = self.map_decimal(fields, mapping.amount.as_ref())?;
         record.currency = self.map_text(fields, mapping.currency.as_ref())?;
         record.payee = self.map_text(fields, mapping.payee.as_ref())?;
@@ -57,7 +69,14 @@ impl TabularRecordReader {
 
         // 然后补充扩展字段和兼容性兜底推断。
         self.map_extra_fields(fields, mapping, &mut record);
-        self.apply_common_fallbacks(fields, mapping, &mut record);
+        self.apply_common_fallbacks(fields, mapping, &mut record)?;
+        if let Some(ref raw) = record.currency
+            && crate::utils::currency::try_normalize(raw).is_none()
+        {
+            return Err(ImporterError::Conversion(format!(
+                "unrecognized currency '{raw}', check currency mapping"
+            )));
+        }
         self.normalize_pay_time_extra(&mut record);
         self.fill_direction_type_extra(&mut record);
 
@@ -73,9 +92,14 @@ impl TabularRecordReader {
         }
 
         let Some(direction) = record
-            .transaction_type
-            .as_deref()
-            .and_then(Self::normalize_direction_text)
+            .split_direction
+            .map(CashflowDirection::label)
+            .or_else(|| {
+                record
+                    .transaction_type
+                    .as_deref()
+                    .and_then(Self::normalize_direction_text)
+            })
         else {
             return;
         };
@@ -119,6 +143,10 @@ impl TabularRecordReader {
         };
 
         if let Some(normalized) = normalize_time_text(&raw) {
+            if record.executed_at.is_none() {
+                record.executed_at =
+                    chrono::NaiveTime::parse_from_str(&normalized, "%H:%M:%S").ok();
+            }
             record.extra.insert("payTime".to_string(), normalized);
         }
     }
@@ -126,10 +154,10 @@ impl TabularRecordReader {
     /// 对常见银行导出列做兜底推断，提升不同表头变体的兼容性。
     fn apply_common_fallbacks(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         mapping: &FieldMapping,
         record: &mut RawRecord,
-    ) {
+    ) -> ImporterResult<()> {
         if record.date.is_none() {
             record.date = self.infer_date_from_common_columns(fields, &mapping.date_formats);
         }
@@ -152,21 +180,29 @@ impl TabularRecordReader {
             record.currency = self.first_non_empty_text(fields, &["币种", "currency", "Currency"]);
         }
 
-        if record.amount.is_none() || record.transaction_type.is_none() {
-            let (amount, direction) = self.infer_split_amount_and_direction(fields);
-            if record.amount.is_none() {
-                record.amount = amount;
-            }
-            if record.transaction_type.is_none() {
-                record.transaction_type = direction;
-            }
+        let (amount, direction) = if mapping.income_amount.is_some() {
+            let income = self.map_decimal(fields, mapping.income_amount.as_ref())?;
+            let expense = self.map_decimal(fields, mapping.expense_amount.as_ref())?;
+            Self::split_amount(income, expense)?
+        } else if record.amount.is_none() || record.transaction_type.is_none() {
+            self.infer_split_amount_and_direction(fields)?
+        } else {
+            return Ok(());
+        };
+        record.amount = record.amount.or(amount);
+        record.split_direction = direction;
+        if let Some(direction) = direction {
+            record
+                .transaction_type
+                .get_or_insert_with(|| direction.label().to_owned());
         }
+        Ok(())
     }
 
     /// 从常见日期列兜底提取交易日期。
     fn infer_date_from_common_columns(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         formats: &[String],
     ) -> Option<NaiveDate> {
         const DATE_KEYS: [&str; 6] = [
@@ -183,7 +219,7 @@ impl TabularRecordReader {
                 continue;
             };
             if let Some(parsed) = self.parse_date(value, formats) {
-                return Some(parsed);
+                return Some(parsed.0);
             }
         }
 
@@ -193,75 +229,68 @@ impl TabularRecordReader {
     /// 读取"支出/收入"分列结构并推断金额与方向。
     fn infer_split_amount_and_direction(
         &self,
-        fields: &HashMap<String, String>,
-    ) -> (Option<Decimal>, Option<String>) {
-        const EXPENSE_KEYS: [&str; 8] = [
-            "支出",
-            "出账金额",
-            "出账",
-            "借方金额",
-            "借方发生额",
-            "debit",
-            "debit_amount",
-            "withdrawal",
-        ];
-        const INCOME_KEYS: [&str; 8] = [
-            "收入",
-            "入账金额",
-            "入账",
-            "贷方金额",
-            "贷方发生额",
-            "credit",
-            "credit_amount",
-            "deposit",
-        ];
-        const EXPENSE_VARIANTS: [&str; 4] = [
-            "交易金额(支出)",
-            "交易金额（支出）",
-            "记账金额(支出)",
-            "记账金额（支出）",
-        ];
-        const INCOME_VARIANTS: [&str; 4] = [
-            "交易金额(收入)",
-            "交易金额（收入）",
-            "记账金额(收入)",
-            "记账金额（收入）",
-        ];
-
-        let expense = self
-            .first_non_empty_decimal(fields, &EXPENSE_KEYS)
-            .or_else(|| self.first_non_empty_decimal(fields, &EXPENSE_VARIANTS));
-        let income = self
-            .first_non_empty_decimal(fields, &INCOME_KEYS)
-            .or_else(|| self.first_non_empty_decimal(fields, &INCOME_VARIANTS));
-
-        let expense = expense.filter(|value| !value.is_zero());
-        let income = income.filter(|value| !value.is_zero());
-
-        match (expense, income) {
-            (Some(value), None) => (Some(value), Some("支出".to_string())),
-            (None, Some(value)) => (Some(value), Some("收入".to_string())),
-            (Some(exp), Some(inc)) => {
-                let net = inc - exp;
-                if net.is_zero() {
-                    (Some(exp), Some("支出".to_string()))
-                } else if net.is_sign_positive() {
-                    (Some(net), Some("收入".to_string()))
-                } else {
-                    (Some(net.abs()), Some("支出".to_string()))
-                }
-            }
-            (None, None) => (None, None),
+        fields: &Fields<'_>,
+    ) -> ImporterResult<(Option<Decimal>, Option<CashflowDirection>)> {
+        // Never mix original and booked currency, even if only one side is present.
+        let read = |key: &str| {
+            fields
+                .get(key)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    parse_decimal(s).ok_or_else(|| {
+                        ImporterError::Conversion(format!("invalid decimal in column '{key}'"))
+                    })
+                })
+                .transpose()
+        };
+        match fields.split {
+            Some((credit, debit)) => Self::split_amount(read(credit)?, read(debit)?),
+            None => Ok((None, None)),
         }
     }
 
-    /// 映射 `extra_fields` 并兼容历史配置方向。
-    ///
-    /// 推荐写法为 `extra_key -> source_column`，同时兼容旧写法
-    /// `source_column -> extra_key`，以减少历史配置迁移成本。
+    pub(super) fn find_split_columns(
+        columns: &std::collections::HashMap<&str, usize>,
+    ) -> Option<(&'static str, &'static str)> {
+        let pairs = [
+            ("记账金额(收入)", "记账金额(支出)"),
+            ("记账金额（收入）", "记账金额（支出）"),
+            ("收入", "支出"),
+            ("入账金额", "出账金额"),
+            ("入账", "出账"),
+            ("贷方金额", "借方金额"),
+            ("贷方发生额", "借方发生额"),
+            ("credit", "debit"),
+            ("credit_amount", "debit_amount"),
+            ("deposit", "withdrawal"),
+            ("交易金额(收入)", "交易金额(支出)"),
+            ("交易金额（收入）", "交易金额（支出）"),
+        ];
+        pairs
+            .into_iter()
+            .find(|(c, d)| columns.contains_key(c) || columns.contains_key(d))
+    }
+
+    fn split_amount(
+        income: Option<Decimal>,
+        expense: Option<Decimal>,
+    ) -> ImporterResult<(Option<Decimal>, Option<CashflowDirection>)> {
+        match (
+            income.filter(|v| !v.is_zero()),
+            expense.filter(|v| !v.is_zero()),
+        ) {
+            (Some(_), Some(_)) => Err(ImporterError::Conversion(
+                "both income and expense are nonzero, cannot infer direction".into(),
+            )),
+            (Some(v), None) => Ok((Some(v.abs()), Some(CashflowDirection::Income))),
+            (None, Some(v)) => Ok((Some(v.abs()), Some(CashflowDirection::Expense))),
+            _ => Ok((None, None)),
+        }
+    }
+
     fn map_extra_fields(
         &self,
-        fields: &HashMap<String, String>,
+        fields: &Fields<'_>,
         mapping: &FieldMapping,
         record: &mut RawRecord,
     ) {

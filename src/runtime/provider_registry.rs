@@ -64,7 +64,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock as Lazy;
 
 use crate::{interface::provider::Provider, providers};
 

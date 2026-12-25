@@ -42,7 +42,11 @@ use std::collections::HashMap;
 use log::trace;
 
 use crate::{
-    model::{account::posting::Posting, config::meta_value::MetaValue, transaction::Transaction},
+    model::{
+        account::posting::Posting,
+        config::meta_value::{MetaValue, escape_string},
+        transaction::Transaction,
+    },
     utils::metadata::ensure_beancount_metadata_key,
 };
 
@@ -63,7 +67,11 @@ impl BeancountWriter {
         tx: &Transaction,
         writer: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
-        trace!("Writing transaction: {:?}", tx);
+        trace!(
+            "stage=render date={} postings={}",
+            tx.date,
+            tx.postings.len()
+        );
 
         let date_format = Self::sanitize_date_format(&self.config.date_format);
         write!(writer, "{} {}", tx.date.format(date_format), tx.flag)?;
@@ -74,18 +82,13 @@ impl BeancountWriter {
                 writeln!(
                     writer,
                     " \"{}\" \"{}\"{}",
-                    self.escape_string(payee),
-                    self.escape_string(narration),
+                    escape_string(payee),
+                    escape_string(narration),
                     tags_links
                 )?;
             }
             (None, narration) => {
-                writeln!(
-                    writer,
-                    " \"{}\"{}",
-                    self.escape_string(narration),
-                    tags_links
-                )?;
+                writeln!(writer, " \"{}\"{}", escape_string(narration), tags_links)?;
             }
         }
 
@@ -231,10 +234,5 @@ impl BeancountWriter {
         } else {
             format!(" {}", parts.join(" "))
         }
-    }
-
-    /// 转义字符串中的反斜杠与双引号，避免语法冲突。
-    fn escape_string(&self, raw: &str) -> String {
-        raw.replace('\\', "\\\\").replace('"', "\\\"")
     }
 }

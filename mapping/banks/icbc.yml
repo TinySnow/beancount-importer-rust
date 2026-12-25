@@ -5,6 +5,8 @@
 # 记账金额(收入), 记账金额(支出), 记账币种, 余额, 对方户名, 对方账户
 
 date: "交易日期"
+income_amount: "记账金额(收入)"
+expense_amount: "记账金额(支出)"
 payee: "对方户名"
 narration: "交易场所"
 currency: "记账币种"

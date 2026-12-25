@@ -7,7 +7,7 @@ use crate::error::{ImporterError, ImporterResult};
 /// 读取并解析一个 YAML 文件。
 ///
 /// 额外处理 UTF-8 BOM，避免某些编辑器保存后导致解析失败。
-pub(super) fn load_yaml_file<T>(path: &Path, label: &str) -> ImporterResult<T>
+pub(crate) fn load_yaml_file<T>(path: &Path, label: &str) -> ImporterResult<T>
 where
     T: DeserializeOwned,
 {

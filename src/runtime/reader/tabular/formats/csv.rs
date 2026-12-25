@@ -46,22 +46,22 @@ impl TabularRecordReader {
         debug!("Decoded content length: {} chars", content.len());
 
         // `skip_lines` 在文本层先执行，后续 csv 解析器只看到有效数据区域。
-        let lines: Vec<&str> = content.lines().skip(self.skip_lines).collect();
-        if lines.is_empty() {
-            warn!(
-                "No data lines found after skipping {} lines",
+        // Preserve quoted newlines and let csv report physical source positions.
+        let start = if self.skip_lines == 0 {
+            0
+        } else {
+            content
+                .match_indices('\n')
+                .nth(self.skip_lines - 1)
+                .map_or(content.len(), |(i, _)| i + 1)
+        };
+        let content = &content[start..];
+        if content.trim().is_empty() {
+            return Err(ImporterError::Config(format!(
+                "no CSV rows after skip_header_lines={}",
                 self.skip_lines
-            );
-            return Ok(TabularData {
-                source_name: "CSV",
-                headers: Vec::new(),
-                rows: Vec::new(),
-                pre_parse_errors: 0,
-            });
+            )));
         }
-
-        let content = lines.join("\n");
-
         let mut builder = ReaderBuilder::new();
         builder
             .delimiter(self.tabular_options.delimiter as u8)
@@ -99,7 +99,12 @@ impl TabularRecordReader {
 
         for (line_index, row_result) in csv_reader.records().enumerate() {
             // `line_index` 是从“数据起始行”计数，需还原为原文件可读行号。
-            let actual_line = line_index + self.skip_lines + if self.has_header { 2 } else { 1 };
+            let position = match &row_result {
+                Ok(row) => row.position(),
+                Err(e) => e.position(),
+            };
+            let actual_line =
+                self.skip_lines + position.map_or(line_index + 1, |p| p.line() as usize);
 
             match row_result {
                 Ok(row) => {

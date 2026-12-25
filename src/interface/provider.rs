@@ -135,7 +135,9 @@ pub trait Provider: Send + Sync {
         mapping: &FieldMapping,
         config: &ProviderConfig,
         strict_mode: bool,
-    ) -> ImporterResult<Vec<RawRecord>>;
+    ) -> ImporterResult<Vec<RawRecord>> {
+        parse_tabular_source(path, mapping, config, strict_mode)
+    }
 
     /// 将一条标准化原始记录转换为一笔 Beancount 交易。
     ///

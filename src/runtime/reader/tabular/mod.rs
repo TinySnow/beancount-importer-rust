@@ -160,10 +160,12 @@ impl TabularRecordReader {
     /// 返回用于映射校验与表头打分的标准字段集合。
     ///
     /// 该函数返回固定顺序数组，避免迭代 `HashMap` 带来的顺序不确定性。
-    fn mapped_specs(mapping: &FieldMapping) -> [(&'static str, Option<&FieldSpec>); 14] {
+    fn mapped_specs(mapping: &FieldMapping) -> [(&'static str, Option<&FieldSpec>); 16] {
         [
             ("date", mapping.date.as_ref()),
             ("amount", mapping.amount.as_ref()),
+            ("income_amount", mapping.income_amount.as_ref()),
+            ("expense_amount", mapping.expense_amount.as_ref()),
             ("currency", mapping.currency.as_ref()),
             ("payee", mapping.payee.as_ref()),
             ("narration", mapping.narration.as_ref()),
