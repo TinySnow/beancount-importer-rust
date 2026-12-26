@@ -112,6 +112,7 @@ mod tests {
             rule::rule_engine::RuleEngine,
             transaction::Transaction,
         },
+        providers::shared::{CashflowTransformOptions, transform_cashflow_record},
     };
 
     use super::transform_records;
@@ -152,6 +153,33 @@ mod tests {
                 NaiveDate::from_ymd_opt(2025, 1, 1).expect("valid date"),
                 "ok",
             )))
+        }
+    }
+
+    /// 测试桩：使用现金流转换逻辑，保留缺日期记录的 strict/non-strict 语义。
+    struct CashflowProvider;
+
+    impl Provider for CashflowProvider {
+        fn name(&self) -> &'static str {
+            "ccb-test"
+        }
+
+        fn transform(
+            &self,
+            record: RawRecord,
+            rule_engine: &RuleEngine,
+            config: &ProviderConfig,
+        ) -> ImporterResult<Option<Transaction>> {
+            transform_cashflow_record(
+                "ccb",
+                "建设银行",
+                CashflowTransformOptions {
+                    default_asset_fallback: "Assets:CCB",
+                },
+                record,
+                rule_engine,
+                config,
+            )
         }
     }
 
@@ -214,5 +242,49 @@ mod tests {
         .expect("transform should succeed");
 
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn multi_column_missing_date_row_keeps_strict_and_non_strict_transform_semantics() {
+        let provider = CashflowProvider;
+        let global = GlobalConfig::default();
+        let rule_engine = RuleEngine::new(&[], &global);
+        let provider_config = ProviderConfig::default();
+
+        let mut valid = RawRecord::new();
+        valid.date = NaiveDate::from_ymd_opt(2026, 3, 1);
+        valid.amount = Some(rust_decimal::Decimal::new(520, 0));
+        valid.transaction_type = Some("支出".to_string());
+
+        let mut missing_date = RawRecord::new();
+        missing_date
+            .extra
+            .insert("note".to_string(), "中段说明".to_string());
+        missing_date
+            .extra
+            .insert("channel".to_string(), "手机银行".to_string());
+        missing_date.source_line = 8;
+
+        let strict_error = transform_records(
+            &provider,
+            vec![valid.clone(), missing_date.clone()],
+            &rule_engine,
+            &provider_config,
+            true,
+            None,
+        )
+        .expect_err("strict mode must still reject a multi-column row without a date");
+        assert!(strict_error.to_string().contains("Missing date"));
+
+        let non_strict_transactions = transform_records(
+            &provider,
+            vec![valid, missing_date],
+            &rule_engine,
+            &provider_config,
+            false,
+            None,
+        )
+        .expect("non-strict mode should warn and retain the valid transaction");
+        assert_eq!(non_strict_transactions.len(), 1);
     }
 }

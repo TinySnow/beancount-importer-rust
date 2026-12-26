@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use regex::Regex;
 
 use crate::{
@@ -23,6 +23,7 @@ mod normalize;
 mod record_mapper;
 
 pub(crate) use normalize::normalize_cell_value;
+use record_mapper::DATE_FALLBACK_KEYS;
 
 use crate::runtime::reader::tabular::{TabularRecordReader, table::TabularData};
 
@@ -157,6 +158,14 @@ impl TabularRecordReader {
                 continue;
             }
 
+            if self.is_non_transaction_footer_row(&row.cells, &columns, mapping) {
+                debug!(
+                    "Line {}: skipping non-transaction footer row without date or amount",
+                    row.line_no
+                );
+                continue;
+            }
+
             // 某些银行 CSV 数据行会在末尾追加一个分隔符，导致"多 1 个空列"。
             // 这里裁掉超出的尾部空列，避免把格式噪音当成结构错误。
             while row.cells.len() > expected_columns
@@ -258,5 +267,82 @@ impl TabularRecordReader {
         first_non_empty.contains("合计")
             || first_non_empty.eq_ignore_ascii_case("total")
             || first_non_empty.eq_ignore_ascii_case("subtotal")
+    }
+
+    /// Identify explanatory footer rows before strict field-count/date checks.
+    ///
+    /// Bank spreadsheets may retain only the first non-empty cell for a footer
+    /// such as "以上数据仅供参考|具体内容请以柜台为准".  Such a row has no
+    /// transaction date and no source amount, so it is safe to ignore in either
+    /// strictness mode.  A row with any source amount remains in the normal
+    /// mapping path and therefore keeps the existing missing-date behavior.
+    fn is_non_transaction_footer_row(
+        &self,
+        cells: &[String],
+        columns: &HashMap<&str, usize>,
+        mapping: Option<&FieldMapping>,
+    ) -> bool {
+        let Some(mapping) = mapping else {
+            return false;
+        };
+
+        let has_source_value = |column: &str| {
+            columns
+                .get(column)
+                .and_then(|index| cells.get(*index))
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if cells
+            .iter()
+            .filter(|value| !value.trim().is_empty())
+            .count()
+            != 1
+        {
+            return false;
+        }
+
+        let has_amount = [
+            mapping.amount.as_ref(),
+            mapping.income_amount.as_ref(),
+            mapping.expense_amount.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|spec| has_source_value(spec.column_name()));
+        let has_split_amount = Self::find_split_columns(columns)
+            .is_some_and(|(income, expense)| has_source_value(income) || has_source_value(expense));
+        if has_amount || has_split_amount {
+            return false;
+        }
+
+        let has_valid_date = mapping
+            .date
+            .as_ref()
+            .and_then(|spec| {
+                let source_value = columns
+                    .get(spec.column_name())
+                    .and_then(|index| cells.get(*index))
+                    .and_then(|value| self.non_empty_value(Some(value.as_str())));
+                source_value.or_else(|| {
+                    spec.default_value()
+                        .and_then(|value| self.non_empty_value(Some(value)))
+                })
+            })
+            .and_then(|value| self.parse_date(value, &mapping.date_formats))
+            .is_some();
+        if has_valid_date {
+            return false;
+        }
+
+        // Preserve the common date-column fallback used by the mapper when the
+        // mapping does not explicitly declare a date field.
+        !DATE_FALLBACK_KEYS.into_iter().any(|key| {
+            columns
+                .get(key)
+                .and_then(|index| cells.get(*index))
+                .and_then(|value| self.non_empty_value(Some(value)))
+                .and_then(|value| self.parse_date(value, &mapping.date_formats))
+                .is_some()
+        })
     }
 }

@@ -26,6 +26,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 - 白盒数据集与配置漂移导致 wechat/jd/mt/icbc/ccb 在严格模式下 0 条成功（skip_header_lines 与列名不匹配）
+- CSV 表头行与 `skip_header_lines` 不一致时，自动扫描文件前 80 行并按 mapping 列名命中数恢复表头。INFO 日志记录采用的行号，找不到候选时返回候选行号和建议配置。
+- 建设银行等银行表格中恰好只有一个非空单元格、无日期且无任何金额的尾部说明行，在 strict 和非 strict 模式静默跳过并记录 DEBUG。多列坏行以及带金额但缺日期的记录继续按原有规则报错或 warning。
 - 银河「红利入账」被当成 0 元卖出：带证券代码的现金收益现在按现金收益记账（借券商现金、贷收益账户，grossPnl/netPnl=0），不再冲减持仓；无法识别买卖方向的非空业务类型改为显式报错，不再用金额符号猜测
 
 ### Changed

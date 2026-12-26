@@ -131,7 +131,7 @@ impl TabularRecordReader {
         let table = if Self::is_spreadsheet_path(path) {
             self.read_spreadsheet_table(path, mapping)?
         } else {
-            self.read_csv_table(path)?
+            self.read_csv_table(path, mapping)?
         };
 
         self.map_table_to_records(table, mapping)
@@ -179,6 +179,18 @@ impl TabularRecordReader {
             ("fee", mapping.fee.as_ref()),
             ("tax", mapping.tax.as_ref()),
         ]
+    }
+
+    /// Whether the mapping contains source column names that can identify a
+    /// header row during format-level recovery.
+    fn has_header_mapping_columns(mapping: &FieldMapping) -> bool {
+        mapping
+            .extra_fields
+            .values()
+            .any(|value| !value.trim().is_empty())
+            || Self::mapped_specs(mapping)
+                .into_iter()
+                .any(|(_, spec)| spec.is_some_and(|field| !field.column_name().trim().is_empty()))
     }
 }
 
@@ -239,5 +251,35 @@ mod tests {
         assert!(!TabularRecordReader::is_spreadsheet_path(Path::new(
             "statement.csv"
         )));
+    }
+
+    #[test]
+    fn csv_recovers_header_when_configured_skip_line_is_one_row_early() {
+        let reader = TabularRecordReader::new(
+            TabularOptions {
+                flexible: true,
+                ..TabularOptions::default()
+            },
+            23,
+            true,
+            true,
+        );
+        let mapping = FieldMapping {
+            date: Some(FieldSpec::Simple("交易时间".to_string())),
+            amount: Some(FieldSpec::Simple("金额".to_string())),
+            date_formats: vec!["%Y/%m/%d %H:%M".to_string()],
+            ..FieldMapping::default()
+        };
+
+        let records = reader
+            .read_file(
+                Path::new("testsets/支付宝交易明细测试数据集.csv"),
+                Some(&mapping),
+            )
+            .expect("CSV header recovery should parse the Alipay sample");
+
+        assert_eq!(records.len(), 23);
+        assert_eq!(records[0].source_line, 26);
+        assert_eq!(records[0].date, chrono::NaiveDate::from_ymd_opt(2026, 3, 1));
     }
 }

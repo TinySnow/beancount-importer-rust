@@ -23,6 +23,15 @@ use crate::{
 
 use crate::runtime::reader::tabular::TabularRecordReader;
 
+pub(crate) const DATE_FALLBACK_KEYS: [&str; 6] = [
+    "交易日期",
+    "记账日",
+    "入账日期",
+    "date",
+    "transaction_date",
+    "booking_date",
+];
+
 impl TabularRecordReader {
     /// 将单行字段映射为 `RawRecord`。
     ///
@@ -205,16 +214,7 @@ impl TabularRecordReader {
         fields: &Fields<'_>,
         formats: &[String],
     ) -> Option<NaiveDate> {
-        const DATE_KEYS: [&str; 6] = [
-            "交易日期",
-            "记账日",
-            "入账日期",
-            "date",
-            "transaction_date",
-            "booking_date",
-        ];
-
-        for key in DATE_KEYS {
+        for key in DATE_FALLBACK_KEYS {
             let Some(value) = self.non_empty_value(fields.get(key).map(String::as_str)) else {
                 continue;
             };

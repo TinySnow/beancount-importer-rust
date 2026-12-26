@@ -496,3 +496,110 @@ fn normalizes_pay_time_from_datetime_text_extra_field() {
         Some("14:37:15")
     );
 }
+
+#[test]
+fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
+    let mapping = FieldMapping {
+        date: Some(FieldSpec::Simple("交易时间".to_string())),
+        amount: Some(FieldSpec::Simple("交易金额".to_string())),
+        date_formats: vec!["%Y-%m-%d %H:%M:%S".to_string()],
+        ..FieldMapping::default()
+    };
+
+    for strict_mode in [false, true] {
+        let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, strict_mode);
+        let table = TabularData {
+            source_name: "XLSX",
+            headers: vec![
+                "交易时间".to_string(),
+                "交易金额".to_string(),
+                "备注".to_string(),
+            ],
+            rows: vec![
+                RowData {
+                    line_no: 7,
+                    cells: vec![
+                        "2026-03-01 10:00:00".to_string(),
+                        "520.00".to_string(),
+                        "交易成功".to_string(),
+                    ],
+                },
+                // calamine may trim trailing empty cells from this footer row.
+                RowData {
+                    line_no: 9,
+                    cells: vec!["以上数据仅供参考|具体内容请以柜台为准".to_string()],
+                },
+            ],
+            pre_parse_errors: 0,
+        };
+
+        let records = reader
+            .map_table_to_records(table, Some(&mapping))
+            .expect("footer should be ignored in either strictness mode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_line, 7);
+    }
+}
+
+#[test]
+fn amount_without_date_is_not_treated_as_a_footer() {
+    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
+    let mapping = FieldMapping {
+        date: Some(FieldSpec::Simple("交易时间".to_string())),
+        amount: Some(FieldSpec::Simple("交易金额".to_string())),
+        ..FieldMapping::default()
+    };
+    let table = TabularData {
+        source_name: "XLSX",
+        headers: vec!["交易时间".to_string(), "交易金额".to_string()],
+        rows: vec![RowData {
+            line_no: 8,
+            cells: vec!["".to_string(), "520.00".to_string()],
+        }],
+        pre_parse_errors: 0,
+    };
+
+    let records = reader
+        .map_table_to_records(table, Some(&mapping))
+        .expect("mapping stage should retain the row for transform validation");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].amount, Some(dec!(520.00)));
+    assert_eq!(records[0].date, None);
+}
+
+#[test]
+fn multi_column_without_date_or_amount_is_not_silently_filtered() {
+    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
+    let mapping = FieldMapping {
+        date: Some(FieldSpec::Simple("交易时间".to_string())),
+        amount: Some(FieldSpec::Simple("交易金额".to_string())),
+        narration: Some(FieldSpec::Simple("摘要".to_string())),
+        ..FieldMapping::default()
+    };
+    let table = TabularData {
+        source_name: "XLSX",
+        headers: vec![
+            "交易时间".to_string(),
+            "交易金额".to_string(),
+            "摘要".to_string(),
+            "渠道".to_string(),
+        ],
+        rows: vec![RowData {
+            line_no: 8,
+            cells: vec![
+                "".to_string(),
+                "".to_string(),
+                "中段说明".to_string(),
+                "手机银行".to_string(),
+            ],
+        }],
+        pre_parse_errors: 0,
+    };
+
+    let records = reader
+        .map_table_to_records(table, Some(&mapping))
+        .expect("multi-column row should retain the original mapping behavior");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].date, None);
+    assert_eq!(records[0].amount, None);
+}

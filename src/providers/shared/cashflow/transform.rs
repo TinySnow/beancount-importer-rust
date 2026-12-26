@@ -256,4 +256,27 @@ mod tests {
 
         assert_eq!(currencies, vec!["USD".to_string(), "USD".to_string()]);
     }
+
+    #[test]
+    fn missing_date_with_amount_remains_a_conversion_error() {
+        let mut record = RawRecord::new();
+        record.amount = Some(dec!(520.00));
+        record.transaction_type = Some("支出".to_string());
+
+        let config = ProviderConfig::default();
+        let global = GlobalConfig::default();
+        let rule_engine = RuleEngine::new(&[], &global);
+
+        let error = transform_cashflow_record(
+            "ccb",
+            "建设银行",
+            TEST_OPTIONS,
+            record,
+            &rule_engine,
+            &config,
+        )
+        .expect_err("a row with an amount but no date must still fail");
+
+        assert!(error.to_string().contains("Missing date"));
+    }
 }

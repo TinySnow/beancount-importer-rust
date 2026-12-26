@@ -60,6 +60,9 @@ rules: []
 - `inventory_seed_exclude_dirs`：目录扫描时跳过的目录名列表（大小写不敏感），默认 `["tmp"]` 用于排除 batch 输出暂存目录
 - 证券最小必填 4 项：`default.asset_account`、`securities_accounts.cash_account`、`default.expense_account`、`default.income_account`。`fee/pnl/rounding` 未配时自动回退（见 §7）
 - 旧平铺字段（`default_cash_account` 等）已移除
+- `skip_header_lines` 是从文件第一行开始计数的跳过行数。启用 `has_header_row` 且配置了 mapping 时，读取器会先检查该位置是否命中映射列名。配置正确时保持原有读取行为。
+- 如果指定位置没有命中任何映射列名，CSV 读取器会在文件前 80 行中扫描表头，按标准字段和 `extra_fields` 的列名精确命中数选择得分最高的行，并使用最早的并列行。日志会记录检测到的原始行号和建议的 `skip_header_lines`，例如 `detected row 25 ... suggested skip_header_lines=24`。
+- 前 80 行没有匹配候选时，读取失败会列出候选行号，并给出 `suggested skip_header_lines=<行号减一>`，同时提示检查 mapping 和源文件。没有表头或关闭 `has_header_row` 时不启用这项恢复。
 
 ## 3. tabular_options
 
@@ -284,18 +287,25 @@ payee:
 ### 6.2 其他 mapping 规则
 
 - `extra_fields` 兼容旧 `csv_column -> metadata_key` 格式（新写法为 `metadata_key -> source_column`）
-- XLSX 输入时 reader 自动按列名匹配得分选择表头行
+- CSV 输入在启用表头且配置了 mapping 时，可按列名匹配得分恢复错误的 `skip_header_lines`。扫描范围为文件前 80 行，优先选择精确命中映射列名最多的行。XLS/XLSX 继续按现有逻辑在跳过区域内选择映射列名得分最高的表头。配置正确时不改变既有行为。
+- 表头自动恢复成功会写入 INFO 日志，包含实际采用的行号和建议配置。恢复失败会返回配置错误，其中包含候选行号和建议的 `skip_header_lines`，便于修正配置。
 - metadata key 输出前自动归一化（中→英、非法→哈希）
 - 无表头文件（`has_header_row: false`）时，读取层自动生成位置列名 `col_0` ~ `col_255`，mapping 里用这些列名
 
-### 6.3 标准字段
+### 6.3 尾部说明行
+
+部分银行的 XLS/XLSX 导出会在交易数据后附加说明文字，例如 `以上数据仅供参考|具体内容请以柜台为准`。只有整行恰好包含 1 个非空单元格，且该行没有可解析的日期，映射的单一金额列、收入/支出金额列以及常见收入/支出拆分列全部为空时，读取器才会在字段数量和日期校验前静默跳过该行，并只写入 DEBUG 日志。该规则在 strict 和非 strict 模式下相同。
+
+多列但无日期无金额的行也不会被当作说明行。它仍按原有逻辑处理，strict 模式继续报错，非 strict 模式继续记录 warning 并跳过失败记录。带有任何金额值但缺少日期的行同样保留该行为。
+
+### 6.4 标准字段
 
 现金流通用：`date` `amount` `currency` `payee` `narration` `transaction_type` `status` `reference`
 证券通用：`symbol` `security_name` `quantity` `unit_price` `fee` `tax`
 
 规则引擎可匹配的字段键：标准键 + `type`（优先读 `extra.type`，否则回退 `transaction_type`）+ 你在 `extra_fields` 里定义的任意 key + 保留扩展键 `peer`/`peerAccount`。
 
-### 6.4 Provider 基线参数
+### 6.5 Provider 基线参数
 
 | Provider | skip_header | encoding | delimiter | 货币 | 源列名（关键字段） |
 |----------|------------|----------|-----------|------|-------------------|
@@ -309,7 +319,7 @@ payee:
 | 银河 | 0 | GBK | `\t` | CNY | 交易日期/摘要/发生金额/余额/交易类型 |
 | futu | 0 | auto | `,` | USD | 交易日期/交易类型/证券代码/数量/成交价格/成交金额 |
 
-### 6.5 收入/支出分列银行账单
+### 6.6 收入/支出分列银行账单
 
 银行账单通常收入金额和支出金额在不同列（非单一金额列）。映射时：
 
@@ -322,7 +332,7 @@ expense_amount: { column: "支出金额", transform: abs }
 
 单列金额中允许常见货币前后缀和规范千分位。无法解析的金额、夹杂文字的数字和溢出值都会产生行级错误。
 
-### 6.6 金额与方向的三种映射模式
+### 6.7 金额与方向的三种映射模式
 
 **模式 A：单金额列 + 明确方向列（最稳）**
 
@@ -333,7 +343,7 @@ amount:
 transaction_type: "收支类型"
 ```
 
-**模式 B：收入/支出分列（常见银行格式）** — 可不显式映射 `amount`，由读取层按常见键自动推断（见 §6.5）。
+**模式 B：收入/支出分列（常见银行格式）** — 可不显式映射 `amount`，由读取层按常见键自动推断（见 §6.6）。
 
 **模式 C：金额永远为正，方向靠文本描述** — 必须映射 `transaction_type` 或 `extra.type`，否则只靠金额符号会误判。
 

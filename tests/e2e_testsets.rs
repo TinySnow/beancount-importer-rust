@@ -14,9 +14,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use beancount_importer_rust::runtime::{
-    cli::{Cli, log_level::LogLevel},
-    run,
+use beancount_importer_rust::{
+    interface::provider::parse_tabular_source,
+    model::{
+        config::{provider::ProviderConfig, tabular_options::TabularOptions},
+        mapping::field_mapping::FieldMapping,
+    },
+    runtime::{
+        cli::{Cli, log_level::LogLevel},
+        run,
+    },
 };
 use regex::Regex;
 
@@ -215,4 +222,67 @@ fn whitebox_testsets_import_end_to_end_in_strict_mode() {
             );
         }
     }
+}
+
+#[test]
+fn alipay_recovers_a_header_when_skip_header_lines_is_one_row_early() {
+    let mapping: FieldMapping =
+        serde_yaml::from_str(include_str!("../testsets/mapping/third_party/alipay.yml"))
+            .expect("Alipay mapping should parse");
+    let config = ProviderConfig {
+        tabular_options: TabularOptions {
+            flexible: true,
+            ..TabularOptions::default()
+        },
+        skip_header_lines: 23,
+        has_header_row: true,
+        ..ProviderConfig::default()
+    };
+
+    let records = parse_tabular_source(
+        Path::new("testsets/支付宝交易明细测试数据集.csv"),
+        &mapping,
+        &config,
+        true,
+    )
+    .expect("header recovery should parse the Alipay sample");
+
+    assert_eq!(records.len(), 23);
+    assert_eq!(records[0].source_line, 26);
+    assert_eq!(records[0].date, chrono::NaiveDate::from_ymd_opt(2026, 3, 1));
+}
+
+#[test]
+fn ccb_footer_without_date_or_amount_is_ignored_in_both_modes() {
+    let path = std::env::temp_dir().join(format!(
+        "beancount-importer-ccb-footer-{}.csv",
+        std::process::id()
+    ));
+    fs::write(
+        &path,
+        "交易时间,交易金额,备注\n2026-03-01 10:00:00,520.00,交易成功\n以上数据仅供参考|具体内容请以柜台为准\n",
+    )
+    .expect("write CCB footer fixture");
+
+    let mapping: FieldMapping = serde_yaml::from_str(
+        "date: 交易时间\namount: 交易金额\ndate_formats: ['%Y-%m-%d %H:%M:%S']\n",
+    )
+    .expect("CCB mapping should parse");
+
+    for strict_mode in [false, true] {
+        let config = ProviderConfig {
+            tabular_options: TabularOptions {
+                flexible: true,
+                ..TabularOptions::default()
+            },
+            has_header_row: true,
+            ..ProviderConfig::default()
+        };
+        let records = parse_tabular_source(&path, &mapping, &config, strict_mode)
+            .expect("CCB footer should not cause a parse failure");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_line, 2);
+    }
+
+    fs::remove_file(path).expect("remove CCB footer fixture");
 }
