@@ -1,316 +1,206 @@
-//! 证券交易分录构建主流程。
-//!
-//! 该模块负责把证券交易上下文转换为最终 `Transaction`，并根据交易语义
-//! 选择现货或逆回购构建路径。
-
+//! Validate statement facts first. Account rules and presentation cannot change them.
 mod accounts;
+#[cfg(test)]
+mod tests;
+
 use super::{
     REPO_FACE_VALUE,
-    posting::{append_buy_fee_or_rounding, append_fee_delta, append_repo_interest_or_loss},
+    context::SecurityRecordContext,
+    logic::{TradeDirection, infer_trade_direction, is_repo_trade},
+    normalize::normalize_security_commodity,
 };
-use rust_decimal::Decimal;
-
 use crate::{
     error::{ImporterError, ImporterResult},
     model::{
         account::{amount::Amount, cost::Cost, posting::Posting, price::Price},
-        config::{meta_value::MetaValue, provider::ProviderConfig},
-        rule::match_result::MatchResult,
-        transaction::Transaction,
+        data::raw_record::RawRecord,
+        transaction::{FinancialEvent, Transaction},
     },
-    providers::shared::{append_extra_metadata, append_order_id, apply_match_result},
 };
+use rust_decimal::Decimal;
 
-use self::accounts::build_trade_account_plan;
-use super::{
-    SecurityTransformOptions,
-    context::SecurityRecordContext,
-    logic::{TradeDirection, infer_trade_direction, is_repo_trade, is_split_trade},
-    normalize::normalize_security_commodity,
-};
-
-/// 构建证券交易分录。
-///
-/// 输入使用 `SecurityRecordContext` 承载，避免长参数链路。
-/// 函数会在必要字段缺失时返回 `ImporterError::Conversion`。
-pub(super) fn build_security_trade_transaction(
-    provider_name: &str,
-    display_name: &str,
-    options: SecurityTransformOptions,
-    match_result: &MatchResult,
-    config: &ProviderConfig,
-    context: SecurityRecordContext,
-) -> ImporterResult<Transaction> {
-    // ETF 份额分拆：同时移除旧份额和添加新份额，无现金无 PnL
-    if is_split_trade(context.transaction_type.as_deref()) {
-        return build_split_transaction(
-            provider_name,
-            display_name,
-            options,
-            match_result,
-            config,
-            context,
-        );
+fn event(row: &RawRecord, symbol: &str, currency: &str) -> ImporterResult<FinancialEvent> {
+    let invalid = |message: &str| ImporterError::Conversion(format!("{message} symbol={symbol}"));
+    let units = row
+        .quantity
+        .ok_or_else(|| invalid("Missing quantity"))?
+        .abs();
+    if row.is_split() {
+        if units.is_zero() {
+            return Err(invalid("zero quantity on split"));
+        }
+        let terms = *row
+            .split
+            .as_deref()
+            .ok_or_else(|| invalid("missing split_new_quantity"))?;
+        if terms.new_quantity <= Decimal::ZERO {
+            return Err(invalid("split_new_quantity must be positive"));
+        }
+        if terms.total_cost.is_some_and(|v| v < Decimal::ZERO) {
+            return Err(invalid("negative split total cost"));
+        }
+        if [row.amount, row.fee, row.tax]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_zero())
+        {
+            return Err(invalid("nonzero cash, fee or tax on split"));
+        }
+        return Ok(FinancialEvent::Split {
+            old_units: units,
+            terms,
+            currency: currency.to_owned(),
+        });
     }
 
-    let SecurityRecordContext {
-        date,
-        amount,
-        cash_currency,
-        payee,
-        narration,
-        transaction_type,
-        reference,
-        symbol,
-        security_name,
-        quantity,
-        unit_price,
-        fee,
-        tax,
-        extra,
-    } = context;
-
-    let symbol = symbol
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ImporterError::Conversion("Missing security symbol".to_string()))?;
-
-    let quantity =
-        quantity.ok_or_else(|| ImporterError::Conversion("Missing quantity".to_string()))?;
-
-    let commodity_symbol = normalize_security_commodity(
-        &symbol,
-        transaction_type.as_deref(),
-        security_name.as_deref(),
-    );
-
-    let narration = match_result
-        .narration
-        .clone()
-        .or(narration)
-        .unwrap_or_else(|| format!("Trade {}", symbol));
-
-    let tx = Transaction::new(date, narration);
-
-    // 交易方向与交易类型共同决定账户选型和金额符号。
-    let trade_direction =
-        infer_trade_direction(transaction_type.as_deref(), amount).ok_or_else(|| {
-            ImporterError::Conversion(format!(
-                "Cannot determine buy/sell direction for transaction type '{}' (symbol '{}'): \
-             neither buy nor sell keyword matched",
-                transaction_type.as_deref().unwrap_or(""),
-                symbol
+    let side =
+        infer_trade_direction(row.transaction_type.as_deref(), row.amount).ok_or_else(|| {
+            invalid(&format!(
+                "Cannot determine buy/sell direction for transaction type '{}'",
+                row.transaction_type.as_deref().unwrap_or("")
             ))
         })?;
-    let is_buy = trade_direction == TradeDirection::Buy;
-    let repo_trade = is_repo_trade(&symbol, transaction_type.as_deref());
-    let account_plan = build_trade_account_plan(match_result, config, is_buy);
-
-    let overflow =
-        || ImporterError::Conversion(format!("trade arithmetic out of range symbol={symbol}"));
-    let units = quantity.abs();
     if units.is_zero() {
-        return Err(ImporterError::Conversion(format!(
-            "zero quantity for trade symbol={symbol}"
-        )));
+        return Err(invalid("zero quantity"));
     }
-    let price = if repo_trade {
+    let buy = side == TradeDirection::Buy;
+    let repo = is_repo_trade(symbol, row.transaction_type.as_deref());
+    let overflow = || invalid("trade arithmetic out of range");
+    let stated_fees = row
+        .fee
+        .unwrap_or_default()
+        .checked_add(row.tax.unwrap_or_default())
+        .ok_or_else(overflow)?;
+    let price = if repo {
         Decimal::from(REPO_FACE_VALUE)
-    } else if let Some(value) = unit_price {
+    } else if let Some(value) = row.unit_price {
         value
     } else {
-        amount
-            .ok_or_else(|| ImporterError::Conversion("missing both price and amount".into()))?
-            .abs()
-            .checked_div(units)
+        let paid = row
+            .amount
+            .ok_or_else(|| invalid("missing both price and amount"))?
+            .abs();
+        let principal = if buy {
+            paid.checked_sub(stated_fees)
+        } else {
+            paid.checked_add(stated_fees)
+        };
+        principal
+            .and_then(|v| v.checked_div(units))
             .ok_or_else(overflow)?
     };
     if price < Decimal::ZERO {
-        return Err(ImporterError::Conversion(format!(
-            "negative trade price symbol={symbol}"
-        )));
+        return Err(invalid("negative trade price"));
     }
     let principal = units.checked_mul(price).ok_or_else(overflow)?;
-    let fees = fee
-        .unwrap_or_default()
-        .checked_add(tax.unwrap_or_default())
-        .ok_or_else(overflow)?;
-    let cash = match amount {
+    let cash = match row.amount {
         Some(value) => value.abs(),
-        None if is_buy => principal.checked_add(fees).ok_or_else(overflow)?,
-        None => principal.checked_sub(fees).ok_or_else(overflow)?,
+        None if buy => principal.checked_add(stated_fees).ok_or_else(overflow)?,
+        None => principal.checked_sub(stated_fees).ok_or_else(overflow)?,
     };
     if cash < Decimal::ZERO {
-        return Err(ImporterError::Conversion(
-            "fees exceed gross proceeds".into(),
-        ));
+        return Err(invalid("fees exceed gross proceeds"));
     }
-    let delta = cash - principal;
-    let holdings = Posting::new(account_plan.holdings_account).with_amount(Amount::new(
-        if is_buy { units } else { -units },
-        commodity_symbol,
-    ));
-    let holdings = if is_buy || repo_trade {
-        holdings.with_cost(Cost::new(price, cash_currency.clone()))
+    // Only an absent statement fee permits inference from the settlement delta.
+    let delta = cash.checked_sub(principal).ok_or_else(overflow)?;
+    let fees = if row.fee.is_some() || row.tax.is_some() {
+        stated_fees
+    } else if (buy && delta > Decimal::ZERO) || (!buy && delta < Decimal::ZERO) {
+        delta.abs()
     } else {
-        holdings
-            .with_inferred_cost()
-            .with_price(Price::new(price, cash_currency.clone()))
+        Decimal::ZERO
     };
-    let tx = tx.with_posting(holdings).with_posting(
-        Posting::new(account_plan.cash_account).with_amount(Amount::new(
-            if is_buy { -cash } else { cash },
-            cash_currency.clone(),
-        )),
-    );
-    let mut tx = if is_buy {
-        append_buy_fee_or_rounding(
-            tx,
-            delta,
-            &cash_currency,
-            &account_plan.fee_account,
-            &account_plan.rounding_account,
-        )
-    } else if repo_trade {
-        append_repo_interest_or_loss(
-            tx,
-            delta,
-            &cash_currency,
-            &account_plan.interest_account,
-            &account_plan.fee_account,
-        )
-    } else {
-        append_fee_delta(tx, -delta, &cash_currency, &account_plan.fee_account)
-            .with_posting(Posting::new(account_plan.pnl_account))
-    };
-    tx.trade_fees = fees;
-    tx = tx.with_meta("symbol", MetaValue::String(symbol));
-    if let Some(security_name) = security_name {
-        tx = tx.with_meta("securityName", MetaValue::String(security_name));
-    }
-    tx = append_order_id(tx, provider_name, reference);
-    tx = append_extra_metadata(tx, provider_name, extra);
-    tx = apply_match_result(
-        tx,
-        provider_name,
-        match_result,
-        payee.or_else(|| Some(options.default_payee.to_string())),
-        display_name,
-    );
-
-    if let Some(fee) = fee {
-        tx = tx.with_meta("fee", MetaValue::Number(fee));
-    }
-    if let Some(tax) = tax {
-        tx = tx.with_meta("tax", MetaValue::Number(tax));
-    }
-
-    Ok(tx)
+    Ok(FinancialEvent::Trade {
+        side,
+        units,
+        price,
+        cash,
+        delta,
+        fees,
+        repo,
+    })
 }
 
-/// 构建 ETF 份额分拆交易：移除旧份额 + 添加新份额，无现金无 PnL。
-fn build_split_transaction(
-    provider_name: &str,
-    display_name: &str,
-    options: SecurityTransformOptions,
-    match_result: &MatchResult,
-    config: &ProviderConfig,
-    context: SecurityRecordContext,
+pub(super) fn build_security_trade_transaction(
+    mut ctx: SecurityRecordContext,
 ) -> ImporterResult<Transaction> {
-    let date = context.date;
-    let cash_currency = context.cash_currency;
-    let symbol = context
+    let rules = &mut ctx.rules;
+    let config = ctx.config;
+    let record = &mut ctx.record;
+    let currency = config.cash_currency(record.currency.as_deref());
+    let symbol = record
         .symbol
+        .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ImporterError::Conversion("missing split symbol".into()))?;
-    let security_name = context.security_name.clone();
-    let quantity = context
-        .quantity
-        .filter(|v| !v.is_zero())
-        .ok_or_else(|| ImporterError::Conversion("missing or zero split quantity".into()))?;
-    let narration = match_result
+        .ok_or_else(|| ImporterError::Conversion("Missing security symbol".into()))?;
+    let event = event(record, symbol, &currency)?;
+    let commodity = normalize_security_commodity(symbol);
+    let action = if matches!(event, FinancialEvent::Split { .. }) {
+        "Split"
+    } else {
+        "Trade"
+    };
+    let narration = rules
         .narration
-        .clone()
-        .or(context.narration)
-        .unwrap_or_else(|| format!("Split {}", symbol));
-
-    let commodity_symbol = normalize_security_commodity(
-        &symbol,
-        context.transaction_type.as_deref(),
-        security_name.as_deref(),
+        .take()
+        .or(record.narration.take())
+        .unwrap_or_else(|| format!("{action} {symbol}"));
+    let mut tx = Transaction::new(ctx.date, narration);
+    let buy = matches!(
+        event,
+        FinancialEvent::Trade {
+            side: TradeDirection::Buy,
+            ..
+        }
     );
-
-    let account_plan = build_trade_account_plan(match_result, config, false);
-
-    let decimal = |field: &str| {
-        context
-            .extra
-            .get(field)
-            .map(|value| {
-                crate::utils::decimal::parse_decimal(value)
-                    .ok_or_else(|| ImporterError::Conversion(format!("invalid split {field}")))
-            })
-            .transpose()
-    };
-    let total_cost = decimal("netPnl")?.unwrap_or_default().abs();
-    let new_quantity = decimal("position")?.unwrap_or(quantity);
-
-    // 新成本价 = 总成本 / 新份额数
-    if new_quantity <= Decimal::ZERO {
-        return Err(ImporterError::Conversion(
-            "split position must be positive".into(),
-        ));
+    let plan = accounts::TradeAccounts { rules, config, buy };
+    let holding = |n| Posting::new(plan.holdings()).with_amount(Amount::new(n, commodity.clone()));
+    match event {
+        FinancialEvent::Split {
+            old_units, terms, ..
+        } => {
+            // Only inventory settlement can supply the replacement basis.
+            tx.postings = vec![
+                holding(-old_units).with_inferred_cost(),
+                holding(terms.new_quantity),
+            ];
+        }
+        FinancialEvent::Trade {
+            units,
+            price,
+            cash,
+            delta,
+            repo,
+            ..
+        } => {
+            let money = |account: String, n| {
+                Posting::new(account).with_amount(Amount::new(n, currency.clone()))
+            };
+            let position = holding(if buy { units } else { -units });
+            let position = if buy || repo {
+                position.with_cost(Cost::new(price, &currency))
+            } else {
+                position
+                    .with_inferred_cost()
+                    .with_price(Price::new(price, &currency))
+            };
+            tx.postings = Vec::with_capacity(4);
+            tx.postings.push(position);
+            tx.postings
+                .push(money(plan.cash(), if buy { -cash } else { cash }));
+            if !delta.is_zero() {
+                let account = plan.adjustment(repo, delta);
+                tx.postings.push(money(
+                    account.into_owned(),
+                    if buy { delta } else { -delta },
+                ));
+            }
+            if !buy && !repo {
+                tx.postings.push(Posting::new(plan.pnl()));
+            }
+        }
+        FinancialEvent::Cash { .. } => unreachable!("cash is routed before trades"),
     }
-    let new_unit_cost = if !total_cost.is_zero() {
-        total_cost
-            .checked_div(new_quantity)
-            .ok_or_else(|| ImporterError::Conversion("split unit cost overflow".into()))?
-            .round_dp(4)
-    } else {
-        rust_decimal::Decimal::ZERO
-    };
-
-    let mut tx = Transaction::new(date, narration);
-
-    // 移除旧份额（用 {} 让 inventory 系统匹配原始 lot）
-    tx = tx.with_posting(
-        Posting::new(&account_plan.holdings_account)
-            .with_amount(Amount::new(-quantity.abs(), commodity_symbol.clone()))
-            .with_inferred_cost(),
-    );
-
-    // 添加新份额（调整后成本）
-    if !new_unit_cost.is_zero() {
-        tx = tx.with_posting(
-            Posting::new(&account_plan.holdings_account)
-                .with_amount(Amount::new(new_quantity, commodity_symbol.clone()))
-                .with_cost(Cost::new(new_unit_cost, cash_currency.clone())),
-        );
-    } else {
-        tx = tx.with_posting(
-            Posting::new(&account_plan.holdings_account)
-                .with_amount(Amount::new(new_quantity, commodity_symbol)),
-        );
-    }
-
-    tx = tx.with_meta("symbol", MetaValue::String(symbol));
-    if let Some(name) = security_name {
-        tx = tx.with_meta("securityName", MetaValue::String(name));
-    }
-
-    tx = append_order_id(tx, provider_name, context.reference);
-    tx = append_extra_metadata(tx, provider_name, context.extra);
-    tx = apply_match_result(
-        tx,
-        provider_name,
-        match_result,
-        context
-            .payee
-            .or_else(|| Some(options.default_payee.to_string())),
-        display_name,
-    );
-
-    Ok(tx)
+    tx.event = Some(event);
+    ctx.enrich(tx)
 }
-
-#[cfg(test)]
-mod tests;

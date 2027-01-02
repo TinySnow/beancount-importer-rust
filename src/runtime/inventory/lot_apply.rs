@@ -1,10 +1,79 @@
-//! Replay each position once. A split must carry the full cost of the removed lots.
-use super::{InventoryLot, InventoryState, lot_matcher::consume_lots};
+//! Only a split event can turn a removal into replacement inventory.
+use super::InventoryState;
 use crate::{
     error::{ImporterError, ImporterResult},
-    model::{account::cost::Cost, transaction::Transaction},
+    model::{
+        account::{cost::Cost, posting::Posting},
+        transaction::{FinancialEvent, SplitTerms, Transaction},
+    },
 };
 use rust_decimal::Decimal;
+
+/// Divide in integral quantity ticks. When the price recurs, distribute the
+/// remainder over a second lot one price tick higher. Both products are exact
+/// even after writing and reloading the ledger. No rounding account is needed.
+fn allocation(total: Decimal, units: Decimal) -> Option<Vec<(Decimal, Decimal)>> {
+    let total = total.normalize();
+    let units = units.normalize();
+    let count = units.mantissa();
+    let mut basis = total.mantissa();
+    let mut scale = total.scale();
+    while scale < Decimal::MAX_SCALE && basis <= Decimal::MAX.mantissa() / 10 {
+        basis *= 10;
+        scale += 1;
+    }
+    let price_scale = scale.checked_sub(units.scale())?;
+    let (price, remainder) = (basis / count, basis % count);
+    let mut result = Vec::with_capacity(2);
+    for (ticks, cost) in [(count - remainder, price), (remainder, price + 1)] {
+        if ticks > 0 {
+            result.push((
+                Decimal::try_from_i128_with_scale(ticks, units.scale()).ok()?,
+                Decimal::try_from_i128_with_scale(cost, price_scale)
+                    .ok()?
+                    .normalize(),
+            ));
+        }
+    }
+    Some(result)
+}
+
+fn replacement_lots(
+    removed: &[Posting],
+    terms: SplitTerms,
+    currency: &str,
+) -> Result<Vec<(Decimal, Decimal)>, &'static str> {
+    let mut total = Decimal::ZERO;
+    for posting in removed {
+        let cost = posting
+            .cost
+            .as_ref()
+            .ok_or("incomplete split basis, check inventory_seed_files")?;
+        if cost.currency != currency {
+            return Err("inconsistent split cost currency");
+        }
+        let units = posting
+            .amount
+            .as_ref()
+            .ok_or("missing split units")?
+            .number
+            .abs()
+            .normalize();
+        let price = cost.number.normalize();
+        let basis = units
+            .checked_mul(price)
+            .filter(|v| v.scale() == units.scale() + price.scale() || price.is_zero())
+            .ok_or("split basis overflow or precision loss")?;
+        total = total
+            .checked_add(basis)
+            .filter(|v| *v - basis == total && *v - total == basis)
+            .ok_or("split cost overflow or precision loss")?;
+    }
+    if terms.total_cost.is_some_and(|declared| declared != total) {
+        return Err("split cost mismatch with removed inventory");
+    }
+    allocation(total, terms.new_quantity).ok_or("unrepresentable split unit cost")
+}
 
 pub(crate) fn resolve_inferred_cost_postings_with_inventory(
     transactions: &mut [Transaction],
@@ -18,8 +87,10 @@ pub(crate) fn resolve_inferred_cost_postings_with_inventory(
                 continue;
             };
             let quantity = amount.number;
+            let replacement =
+                matches!(tx.event, Some(FinancialEvent::Split { .. })) && quantity > Decimal::ZERO;
             if quantity.is_zero()
-                || (posting.cost.is_none() && !posting.inferred_cost && quantity.is_sign_negative())
+                || (!replacement && posting.cost.is_none() && !posting.inferred_cost)
             {
                 rewritten.push(posting);
                 continue;
@@ -30,77 +101,55 @@ pub(crate) fn resolve_inferred_cost_postings_with_inventory(
                     tx.date, amount.currency
                 ))
             };
-            if quantity.is_sign_positive() {
-                // The only unpriced increase in a split follows a reduction of the same commodity.
-                if posting.cost.is_none() {
-                    let mut removed = Decimal::ZERO;
-                    let mut currency = None;
-                    for old in &rewritten {
-                        let Some(units) = &old.amount else { continue };
-                        if old.account != posting.account
-                            || units.currency != amount.currency
-                            || units.number >= Decimal::ZERO
-                        {
-                            continue;
-                        }
-                        let cost = old.cost.as_ref().ok_or_else(|| {
-                            problem("incomplete split basis, check inventory_seed_files")
-                        })?;
-                        if currency.is_some_and(|c| c != cost.currency) {
-                            return Err(problem("multiple split cost currencies"));
-                        }
-                        currency = Some(cost.currency.as_str());
-                        removed = units
-                            .number
-                            .abs()
-                            .checked_mul(cost.number)
-                            .and_then(|v| removed.checked_add(v))
-                            .ok_or_else(|| problem("split cost overflow"))?;
+            let lots = inventory
+                .lots
+                .entry((posting.account.clone(), amount.currency.clone()))
+                .or_default();
+            if quantity > Decimal::ZERO {
+                if let Some(FinancialEvent::Split {
+                    terms, currency, ..
+                }) = &tx.event
+                {
+                    for (units, price) in
+                        replacement_lots(&rewritten, *terms, currency).map_err(problem)?
+                    {
+                        let mut new = posting.clone();
+                        new.amount.as_mut().expect("split increase").number = units;
+                        let cost = Cost::new(price, currency);
+                        lots.buy(units, cost.clone(), tx.date);
+                        rewritten.push(new.with_cost(cost));
                     }
-                    if let Some(currency) = currency {
-                        let unit = removed
-                            .checked_div(quantity)
-                            .ok_or_else(|| problem("split price overflow"))?;
-                        posting.cost = Some(Cost::new(unit.round_dp(4), currency));
+                } else {
+                    if let Some(cost) = posting.cost.clone() {
+                        lots.buy(quantity, cost, tx.date);
                     }
+                    rewritten.push(posting);
                 }
-                if let Some(mut cost) = posting.cost.clone() {
-                    cost.date.get_or_insert(tx.date);
-                    inventory
-                        .lots
-                        .entry((posting.account.clone(), amount.currency.clone()))
-                        .or_default()
-                        .push_back(InventoryLot {
-                            remaining: quantity,
-                            cost,
-                        });
-                }
-                rewritten.push(posting);
                 continue;
             }
-            let key = (posting.account.clone(), amount.currency.clone());
-            let lots = inventory.lots.entry(key).or_default();
             let target = if posting.inferred_cost {
                 None
             } else {
                 posting.cost.as_ref()
             };
-            let (matched, rest) = consume_lots(lots, quantity.abs(), target);
+            let rest = lots
+                .consume(quantity.abs(), target, |units, cost| {
+                    let mut split = posting.clone();
+                    split.amount.as_mut().expect("sale has amount").number = -units;
+                    split.cost = Some(cost.clone());
+                    split.inferred_cost = false;
+                    rewritten.push(split);
+                })
+                .map_err(problem)?;
             if !rest.is_zero() {
-                log::warn!(
-                    "stage=inventory date={} commodity={} unmatched={rest} check inventory_seed_files",
-                    tx.date,
-                    amount.currency
-                );
-            }
-            for lot in matched {
-                let mut split = posting.clone();
-                split.amount.as_mut().expect("sale has amount").number = -lot.quantity;
-                split.cost = Some(lot.cost);
-                split.inferred_cost = false;
-                rewritten.push(split);
-            }
-            if !rest.is_zero() {
+                if matches!(tx.event, Some(FinancialEvent::Split { .. })) {
+                    return Err(problem(
+                        "incomplete split basis, check inventory_seed_files",
+                    ));
+                }
+                inventory
+                    .unmatched
+                    .push((tx.date, amount.currency.clone(), rest));
                 posting.amount.as_mut().expect("sale has amount").number = -rest;
                 rewritten.push(posting);
             }
@@ -108,4 +157,28 @@ pub(crate) fn resolve_inferred_cost_postings_with_inventory(
         tx.postings = rewritten;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_and_recurring_allocations_conserve_total_and_quantity() {
+        for cents in [0, 1, 7, 100, 1001, 23456789] {
+            let total = Decimal::new(cents, 2);
+            for n in 1..=101 {
+                for scale in [0, 1, 4, 8] {
+                    let units = Decimal::new(n, scale);
+                    let lots = allocation(total, units).unwrap();
+                    assert_eq!(lots.iter().map(|(q, _)| q).sum::<Decimal>(), units);
+                    assert_eq!(lots.iter().map(|(q, c)| q * c).sum::<Decimal>(), total);
+                    assert!(
+                        lots.iter()
+                            .all(|(q, c)| *q > Decimal::ZERO && *c >= Decimal::ZERO)
+                    );
+                }
+            }
+        }
+    }
 }

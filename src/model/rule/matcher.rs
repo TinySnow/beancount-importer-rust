@@ -36,8 +36,6 @@
 
 use std::borrow::Cow;
 
-use rust_decimal::Decimal;
-
 use crate::model::{
     data::raw_record::RawRecord,
     rule::{condition::Condition, condition_operator::ConditionOperator},
@@ -65,88 +63,55 @@ impl Matcher {
         record: &RawRecord,
         captures: &mut Vec<String>,
     ) -> bool {
-        let field_names = condition
+        use ConditionOperator::*;
+        condition
             .field
             .iter()
-            .chain(condition.fields.iter().flatten());
-
-        for field_name in field_names {
-            let field_value = Self::field_value(record, field_name);
-
-            let matched = match &condition.operator {
-                ConditionOperator::Equals(expected) => field_value
-                    .as_deref()
-                    .map(|value| value == expected)
-                    .unwrap_or(false),
-
-                ConditionOperator::Contains(pattern) => field_value
-                    .as_deref()
-                    .map(|value| value.contains(pattern))
-                    .unwrap_or(false),
-
-                ConditionOperator::Regex(regex) => match field_value.as_deref() {
-                    Some(value) => match regex.captures(value) {
-                        Some(caps) => {
-                            for cap in caps.iter().skip(1) {
-                                captures.push(cap.map_or("", |hit| hit.as_str()).to_string());
-                            }
-                            true
-                        }
-                        None => false,
-                    },
-                    None => false,
-                },
-
-                ConditionOperator::StartsWith(prefix) => field_value
-                    .as_deref()
-                    .map(|value| value.starts_with(prefix))
-                    .unwrap_or(false),
-
-                ConditionOperator::EndsWith(suffix) => field_value
-                    .as_deref()
-                    .map(|value| value.ends_with(suffix))
-                    .unwrap_or(false),
-
-                ConditionOperator::GreaterThan(threshold) => {
-                    Self::parse_decimal_field(record, field_name, field_value.as_deref())
-                        .map(|value| value > *threshold)
-                        .unwrap_or(false)
+            .chain(condition.fields.iter().flatten())
+            .any(|field| {
+                let numeric = || match field.as_str() {
+                    "amount" => record.amount,
+                    "quantity" => record.quantity,
+                    "unit_price" => record.unit_price,
+                    "fee" => record.fee,
+                    "tax" => record.tax,
+                    _ => Self::field_value(record, field)
+                        .as_deref()
+                        .and_then(crate::utils::decimal::parse_decimal),
+                };
+                match &condition.operator {
+                    GreaterThan(min) => return numeric().is_some_and(|n| n > *min),
+                    LessThan(max) => return numeric().is_some_and(|n| n < *max),
+                    Between { min, max } => {
+                        return numeric().is_some_and(|n| n >= *min && n <= *max);
+                    }
+                    _ => {}
                 }
-
-                ConditionOperator::LessThan(threshold) => {
-                    Self::parse_decimal_field(record, field_name, field_value.as_deref())
-                        .map(|value| value < *threshold)
-                        .unwrap_or(false)
+                let Some(value) = Self::field_value(record, field) else {
+                    return matches!(condition.operator, IsEmpty);
+                };
+                let text = value.as_ref();
+                match &condition.operator {
+                    Equals(s) => text == s,
+                    Contains(s) => text.contains(s),
+                    StartsWith(s) => text.starts_with(s),
+                    EndsWith(s) => text.ends_with(s),
+                    In(options) => options.iter().any(|s| s == text),
+                    IsEmpty => text.is_empty(),
+                    NotEmpty => !text.is_empty(),
+                    Regex(re) if re.captures_len() == 1 => re.is_match(text),
+                    Regex(re) => re.captures(text).is_some_and(|groups| {
+                        captures.extend(
+                            groups
+                                .iter()
+                                .skip(1)
+                                .map(|m| m.map_or("", |v| v.as_str()).to_owned()),
+                        );
+                        true
+                    }),
+                    GreaterThan(_) | LessThan(_) | Between { .. } => unreachable!(),
                 }
-
-                ConditionOperator::Between { min, max } => {
-                    Self::parse_decimal_field(record, field_name, field_value.as_deref())
-                        .map(|value| value >= *min && value <= *max)
-                        .unwrap_or(false)
-                }
-
-                ConditionOperator::In(values) => field_value
-                    .as_deref()
-                    .map(|value| values.iter().any(|candidate| candidate == value))
-                    .unwrap_or(false),
-
-                ConditionOperator::NotEmpty => field_value
-                    .as_deref()
-                    .map(|value| !value.is_empty())
-                    .unwrap_or(false),
-
-                ConditionOperator::IsEmpty => field_value
-                    .as_deref()
-                    .map(|value| value.is_empty())
-                    .unwrap_or(true),
-            };
-
-            if matched {
-                return true;
-            }
-        }
-
-        false
+            })
     }
 
     /// 读取字段值并统一成字符串视图。
@@ -174,25 +139,6 @@ impl Matcher {
                 .tax
                 .map(|value| Cow::Owned(value.normalize().to_string())),
             _ => record.get(field_name).map(Cow::Borrowed),
-        }
-    }
-
-    /// 将目标字段解析成十进制数值，供数值比较使用。
-    ///
-    /// 优先读取 `RawRecord` 中已解析的强类型数值字段，
-    /// 对其它字段则尝试从字符串回退解析。
-    fn parse_decimal_field(
-        record: &RawRecord,
-        field_name: &str,
-        fallback: Option<&str>,
-    ) -> Option<Decimal> {
-        match field_name {
-            "amount" => record.amount,
-            "quantity" => record.quantity,
-            "unit_price" => record.unit_price,
-            "fee" => record.fee,
-            "tax" => record.tax,
-            _ => fallback.and_then(crate::utils::decimal::parse_decimal),
         }
     }
 }

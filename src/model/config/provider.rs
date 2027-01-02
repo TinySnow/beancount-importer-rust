@@ -65,23 +65,18 @@ use crate::model::{
 #[serde(deny_unknown_fields)]
 pub struct SecuritiesAccountsConfig {
     /// 券商现金账户。
-    #[serde(default)]
     pub cash_account: Option<String>,
 
     /// 手续费账户。
-    #[serde(default)]
     pub fee_account: Option<String>,
 
     /// 盈亏账户。
-    #[serde(default)]
     pub pnl_account: Option<String>,
 
     /// 逆回购利息账户。
-    #[serde(default)]
     pub repo_interest_account: Option<String>,
 
     /// 舍入差异账户。
-    #[serde(default)]
     pub rounding_account: Option<String>,
 }
 
@@ -89,7 +84,7 @@ pub struct SecuritiesAccountsConfig {
 ///
 /// 该结构描述一个供应商从解析到写出的完整参数集合。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
     /// 供应商显示名称。
     pub name: Option<String>,
@@ -131,17 +126,15 @@ pub struct ProviderConfig {
     ///   currency: "CNY"
     /// ```
     ///
-    #[serde(default, rename = "default")]
+    #[serde(rename = "default")]
     pub defaults: CommonDefaultsConfig,
 
     /// 证券账户子结构（推荐新配置使用）。
-    #[serde(default)]
     pub securities_accounts: SecuritiesAccountsConfig,
 
     /// 历史 lot 预加载文件列表（Beancount）。
     ///
     /// 用于跨账期导入时补充历史持仓，减少卖出分录的 lot 二义性。
-    #[serde(default)]
     pub inventory_seed_files: Vec<String>,
 
     /// 库存 seed 目录扫描时跳过的目录名列表（大小写不敏感）。
@@ -149,40 +142,24 @@ pub struct ProviderConfig {
     /// batch 模式的输出暂存目录（如 `tmp`）默认被排除，避免其副本
     /// 与最终月账单重复注册 lot。默认值为 `["tmp"]`，可用空数组 `[]`
     /// 关闭排除。
-    #[serde(default = "default_seed_exclude_dirs")]
     pub inventory_seed_exclude_dirs: Vec<String>,
 
     /// 表格解析选项（CSV/电子表格共用）。
-    #[serde(default)]
     pub tabular_options: TabularOptions,
 
     /// 供应商规则列表。
-    #[serde(default)]
     pub rules: Vec<Rule>,
 
     /// 输出格式覆盖项。
-    #[serde(default)]
     pub output: OutputOverrides,
 
     /// 文件开头需要跳过的非数据行数。
     ///
     /// 适用于导出文件在真实表头前存在额外说明行的情况。
-    #[serde(default)]
     pub skip_header_lines: usize,
 
     /// 数据是否包含表头行。
-    #[serde(default = "default_true")]
     pub has_header_row: bool,
-}
-
-/// `has_header_row` 字段默认值工厂函数。
-fn default_true() -> bool {
-    true
-}
-
-/// `inventory_seed_exclude_dirs` 字段默认值：跳过 `tmp` 暂存目录。
-fn default_seed_exclude_dirs() -> Vec<String> {
-    vec!["tmp".to_string()]
 }
 
 /// 返回有效（非空白）字符串引用。
@@ -203,7 +180,7 @@ impl Default for ProviderConfig {
             defaults: CommonDefaultsConfig::default(),
             securities_accounts: SecuritiesAccountsConfig::default(),
             inventory_seed_files: Vec::new(),
-            inventory_seed_exclude_dirs: default_seed_exclude_dirs(),
+            inventory_seed_exclude_dirs: vec!["tmp".into()],
             tabular_options: TabularOptions::default(),
             rules: Vec::new(),
             output: OutputOverrides::default(),
@@ -219,13 +196,7 @@ impl ProviderConfig {
         self.default_asset_account = self.defaults.asset_account.clone();
         self.default_expense_account = self.defaults.expense_account.clone();
         self.default_income_account = self.defaults.income_account.clone();
-        self.default_currency = self
-            .defaults
-            .currency
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        self.default_currency = self.defaults.currency();
     }
 
     /// 合并全局配置（供应商配置优先）。
@@ -255,18 +226,31 @@ impl ProviderConfig {
         self.normalize_default_group();
 
         // 通用账户与币种按“供应商优先、全局兜底”合并。
-        if self.default_asset_account.is_none() {
-            self.default_asset_account = global.default_asset_account.clone();
-        }
-        if self.default_expense_account.is_none() {
-            self.default_expense_account = global.default_expense_account.clone();
-        }
-        if self.default_income_account.is_none() {
-            self.default_income_account = global.default_income_account.clone();
-        }
-        if self.default_currency.is_none() {
-            self.default_currency = Some(global.default_currency.clone());
-        }
+        let inherit = |field: &mut Option<String>, default: &Option<String>| {
+            if field.is_none() {
+                field.clone_from(default);
+            }
+        };
+        inherit(
+            &mut self.default_asset_account,
+            &global.default_asset_account,
+        );
+        inherit(
+            &mut self.default_expense_account,
+            &global.default_expense_account,
+        );
+        inherit(
+            &mut self.default_income_account,
+            &global.default_income_account,
+        );
+        self.default_currency
+            .get_or_insert_with(|| global.default_currency.clone());
+    }
+
+    pub(crate) fn cash_currency(&self, currency: Option<&str>) -> String {
+        crate::utils::currency::normalize_cash_currency(
+            currency.or(self.default_currency.as_deref()),
+        )
     }
 
     /// 获取证券场景有效现金账户。

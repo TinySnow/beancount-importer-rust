@@ -215,3 +215,172 @@ fn test_tags_and_links_are_emitted_on_header_line() {
     assert!(!result.contains("; Tags:"));
     assert!(!result.contains("; Links:"));
 }
+
+#[test]
+fn spilled_cash_runs_match_stably_sorted_library_output() {
+    use crate::model::config::meta_value::MetaValue;
+    let config = OutputConfig {
+        emit_open_directives: true,
+        ..Default::default()
+    };
+    let mut ledger = Ledger::new(config.clone());
+    ledger.spill = Some(scratch_file().unwrap());
+    let mut rows = Vec::new();
+    for (i, day) in [3, 2, 2, 2, 1, 2, 3, 1].into_iter().enumerate() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        let text = if i == 0 { BLOCK + 1 } else { BLOCK / 3 };
+        let tx = Transaction::new(date, format!("{i}-{}\"\\\n尾", "字".repeat(text)))
+            .with_meta("note", MetaValue::String("多\r\n行\"\\\0".into()))
+            .with_posting(Posting::new(format!("Assets:A{i}")));
+        ledger
+            .push(&tx, Some((date, true, None, true, None)))
+            .unwrap();
+        rows.push(tx);
+    }
+    assert!(ledger.spill.is_some());
+    let mut actual = Vec::new();
+    ledger.write(&mut actual).unwrap();
+    rows.sort_by_key(|tx| tx.date);
+    let mut expected = Vec::new();
+    BeancountWriter::new(config)
+        .write(&rows, &mut expected)
+        .unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual == expected);
+    let text = String::from_utf8(actual).unwrap();
+    assert!(text.contains("多\\r\\n行\\\"\\\\\0"));
+    assert!(text.starts_with("2026-01-01 open Assets:A0"));
+}
+
+#[test]
+fn sequential_spill_preserves_ties_and_small_final_block() {
+    let mut ledger = Ledger::new(Default::default());
+    let day = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+    let tx = Transaction::new(day, "a".repeat(8192));
+    let mut rows = vec![tx; 140];
+    rows.push(Transaction::new(day, "tail"));
+    for tx in &rows {
+        ledger
+            .push(tx, Some((day, true, None, true, None)))
+            .unwrap();
+    }
+    assert!(ledger.spill.is_some() && !ledger.block.is_empty());
+    let mut result = Vec::new();
+    ledger.write(&mut result).unwrap();
+    let mut expected = Vec::new();
+    BeancountWriter::new(Default::default())
+        .write(&rows, &mut expected)
+        .unwrap();
+    assert!(result == expected);
+}
+
+#[test]
+fn truncated_spool_is_an_error_in_both_replay_orders() {
+    for days in [[1, 2], [2, 1]] {
+        let mut ledger = Ledger::new(Default::default());
+        ledger.spill = Some(scratch_file().unwrap());
+        for n in days {
+            let day = NaiveDate::from_ymd_opt(2026, 2, n).unwrap();
+            let tx = Transaction::new(day, "x".repeat(BLOCK));
+            ledger
+                .push(&tx, Some((day, true, None, true, None)))
+                .unwrap();
+        }
+        ledger
+            .spill
+            .as_ref()
+            .unwrap()
+            .set_len(ledger.offset - 1)
+            .unwrap();
+        let err = ledger.write(&mut io::sink()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+}
+
+#[test]
+fn spilled_replay_propagates_disconnect_and_flush_failure_without_retry() {
+    struct Sink {
+        limit: usize,
+        sent: usize,
+        failed: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(!self.failed, "retried after disconnect");
+            if self.sent == self.limit {
+                self.failed = true;
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let n = (self.limit - self.sent).min(bytes.len()).min(997);
+            self.sent += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+    for days in [[1, 2], [2, 1]] {
+        for (limit, kind) in [
+            (BLOCK + 1, io::ErrorKind::ConnectionReset),
+            (usize::MAX, io::ErrorKind::TimedOut),
+        ] {
+            let mut ledger = Ledger::new(Default::default());
+            ledger.spill = Some(scratch_file().unwrap());
+            for n in days {
+                let day = NaiveDate::from_ymd_opt(2026, 2, n).unwrap();
+                let tx = Transaction::new(day, "x".repeat(BLOCK));
+                ledger
+                    .push(&tx, Some((day, true, None, true, None)))
+                    .unwrap();
+            }
+            let expected = ledger.offset as usize;
+            let mut out = Sink {
+                limit,
+                sent: 0,
+                failed: false,
+            };
+            assert_eq!(ledger.write(&mut out).unwrap_err().kind(), kind);
+            assert_eq!(out.sent, limit.min(expected));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scratch_is_private_and_unlinked_before_use() {
+    use std::os::unix::fs::MetadataExt;
+    let mut file = scratch_file().unwrap();
+    let metadata = file.metadata().unwrap();
+    assert_eq!(metadata.nlink(), 0);
+    assert_eq!(metadata.mode() & 0o077, 0);
+    file.write_all(b"private").unwrap();
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"private");
+}
+
+#[test]
+fn late_disorder_after_sequential_spill_replays_the_pending_tail_first() {
+    let mut ledger = Ledger::new(Default::default());
+    for (day, text) in [
+        (2, "x".repeat(SEQUENTIAL_LIMIT as usize)),
+        (1, "first".into()),
+    ] {
+        let date = NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        ledger
+            .push(
+                &Transaction::new(date, text),
+                Some((date, true, None, true, None)),
+            )
+            .unwrap();
+    }
+    assert!(ledger.spill.is_some() && !ledger.block.is_empty());
+    let mut output = Vec::new();
+    ledger.write(&mut output).unwrap();
+    assert!(output.starts_with(b"2026-01-01 * \"first\"\n\n2026-01-02 * \"xxx"));
+    assert_eq!(
+        output.iter().filter(|&&b| b == b'x').count(),
+        SEQUENTIAL_LIMIT as usize
+    );
+}

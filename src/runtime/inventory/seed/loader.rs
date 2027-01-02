@@ -1,5 +1,5 @@
 //! Replay holdings by transaction date, with deterministic file and line tie breaks.
-use super::super::{InventoryLot, InventoryState, lot_matcher::consume_lots};
+use super::super::InventoryState;
 use super::parser::{parse_seed_posting_line, parse_seed_transaction_date};
 use crate::{
     error::{ImporterError, ImporterResult},
@@ -12,19 +12,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
 pub(crate) fn load_seed_inventory_from_files(
     paths: &[String],
     exclude: &[String],
     cutoff: Option<NaiveDate>,
 ) -> ImporterResult<InventoryState> {
+    replay(&seed_files(paths, exclude)?, cutoff)
+}
+
+pub(crate) fn seed_files(
+    paths: &[String],
+    exclude: &[String],
+) -> ImporterResult<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     for path in paths {
         collect(Path::new(path), exclude, &mut files).map_err(|e| {
             ImporterError::Io(e).with_context(format!("stage=inventory seed={path}"))
         })?;
     }
+    Ok(files)
+}
+
+pub(crate) fn replay(
+    files: &BTreeSet<PathBuf>,
+    cutoff: Option<NaiveDate>,
+) -> ImporterResult<InventoryState> {
     let mut entries = Vec::new();
-    for file in &files {
+    for file in files {
         let content = fs::read_to_string(file).map_err(|e| {
             ImporterError::Io(e).with_context(format!("stage=inventory seed={}", file.display()))
         })?;
@@ -32,7 +47,9 @@ pub(crate) fn load_seed_inventory_from_files(
         for (index, line) in content.lines().enumerate() {
             if !line.starts_with(char::is_whitespace) && !line.is_empty() {
                 date = parse_seed_transaction_date(line.trim_start_matches('\u{feff}'));
-                if date.is_none() && matches!(line.split_whitespace().nth(1), Some("*" | "!")) {
+                if date.is_none()
+                    && matches!(line.split_whitespace().nth(1), Some("*" | "!" | "txn"))
+                {
                     return Err(ImporterError::Parse {
                         line: index + 1,
                         message: format!(
@@ -48,31 +65,16 @@ pub(crate) fn load_seed_inventory_from_files(
                 continue;
             }
             // An absent sell cost date is a wildcard. Only buys inherit their date.
-            let Some(posting) = parse_seed_posting_line(line) else {
-                if line.contains('{')
-                    && line
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|a| a.contains(':') && !a.ends_with(':'))
-                {
-                    return Err(ImporterError::Parse {
-                        line: index + 1,
-                        message: format!(
-                            "stage=inventory seed={} unsupported position",
-                            file.display()
-                        ),
-                    });
-                }
+            let Some(posting) =
+                parse_seed_posting_line(line).map_err(|reason| ImporterError::Parse {
+                    line: index + 1,
+                    message: format!("stage=inventory seed={} {reason}", file.display()),
+                })?
+            else {
                 continue;
             };
             if is_fiat_currency(&posting.commodity) || posting.quantity.is_zero() {
                 continue;
-            }
-            if posting.cost.is_none() && line.contains('{') && !line.contains("{}") {
-                return Err(ImporterError::Parse {
-                    line: index + 1,
-                    message: format!("stage=inventory seed={} invalid cost", file.display()),
-                });
             }
             entries.push((day, posting, file, index + 1));
         }
@@ -85,15 +87,16 @@ pub(crate) fn load_seed_inventory_from_files(
             .entry((posting.account, posting.commodity))
             .or_default();
         if posting.quantity.is_sign_positive() {
-            if let Some(mut cost) = posting.cost {
-                cost.date.get_or_insert(day);
-                lots.push_back(InventoryLot {
-                    remaining: posting.quantity,
-                    cost,
-                });
+            if let Some(cost) = posting.cost {
+                lots.buy(posting.quantity, cost, day);
             }
         } else {
-            let (_, remaining) = consume_lots(lots, posting.quantity.abs(), posting.cost.as_ref());
+            let remaining = lots
+                .consume(posting.quantity.abs(), posting.cost.as_ref(), |_, _| {})
+                .map_err(|reason| ImporterError::Parse {
+                    line,
+                    message: format!("stage=inventory seed={} {reason}", file.display()),
+                })?;
             if !remaining.is_zero() {
                 log::warn!(
                     "stage=inventory seed={} line={line} unmatched={remaining} check prior holdings",
@@ -106,7 +109,13 @@ pub(crate) fn load_seed_inventory_from_files(
 }
 
 fn collect(path: &Path, exclude: &[String], files: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
-    if !path.is_dir() {
+    let meta = path.metadata()?;
+    if !meta.is_dir() {
+        if !meta.is_file() {
+            return Err(std::io::Error::other(
+                "expected a regular inventory file or directory",
+            ));
+        }
         files.insert(path.canonicalize()?);
         return Ok(());
     }

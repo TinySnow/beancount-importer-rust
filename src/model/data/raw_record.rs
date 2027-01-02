@@ -40,6 +40,25 @@ pub enum CashflowDirection {
 }
 
 impl CashflowDirection {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.to_ascii_lowercase();
+        if raw.contains("支出")
+            || raw.contains("转出")
+            || normalized.contains("expense")
+            || normalized == "out"
+        {
+            Some(Self::Expense)
+        } else if raw.contains("收入")
+            || raw.contains("转入")
+            || normalized.contains("income")
+            || normalized == "in"
+        {
+            Some(Self::Income)
+        } else {
+            None
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Income => "收入",
@@ -58,6 +77,12 @@ pub struct RawRecord {
     pub executed_at: Option<chrono::NaiveTime>,
     #[serde(skip)]
     pub split_direction: Option<CashflowDirection>,
+    /// Parsed from the statement before matching rules or rendering metadata.
+    #[serde(skip)]
+    pub commission_date: Option<NaiveDate>,
+    /// Only splits need these fields. Keep ordinary statement rows compact.
+    #[serde(skip)]
+    pub split: Option<Box<crate::model::transaction::SplitTerms>>,
     /// 交易日期。
     pub date: Option<NaiveDate>,
     /// 交易金额（正负方向由上游解析规则决定）。
@@ -158,10 +183,7 @@ impl RawRecord {
             "symbol" => self.symbol.as_deref(),
             "security_name" => self.security_name.as_deref(),
             "currency" => self.currency.as_deref(),
-            // 这里保留 `peer` / `peerAccount` 的直读行为，
-            // 避免与旧规则中的 `counterparty*` 语义混淆。
-            "peer" => self.extra.get("peer").map(String::as_str),
-            "peerAccount" => self.extra.get("peerAccount").map(String::as_str),
+            // peer 和 peerAccount 仍按原名读取，不别名到 counterparty。
             _ => self.extra.get(field).map(String::as_str),
         }
     }
@@ -186,6 +208,14 @@ impl RawRecord {
     /// ```
     pub fn set_extra(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.extra.insert(key.into(), value.into());
+    }
+
+    pub(crate) fn is_split(&self) -> bool {
+        self.transaction_type.as_deref().is_some_and(|kind| {
+            kind.contains("分拆")
+                || kind.contains("拆分")
+                || kind.trim().eq_ignore_ascii_case("split")
+        })
     }
 
     /// 判断记录是否为证券交易。

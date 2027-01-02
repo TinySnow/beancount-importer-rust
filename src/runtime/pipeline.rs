@@ -5,142 +5,187 @@ use crate::{
     error::{ImporterError, ImporterResult},
     interface::provider::Provider,
     model::{
-        config::provider::ProviderConfig, data::raw_record::RawRecord,
-        rule::rule_engine::RuleEngine, transaction::Transaction,
+        data::raw_record::RawRecord, rule::rule_engine::RuleEngine, transaction::FinancialEvent,
     },
 };
 
 use super::{
-    inventory::{load_seed_inventory_from_files, resolve_inferred_cost_postings_with_inventory},
+    config_loader::LoadedConfig,
+    inventory::{resolve_inferred_cost_postings_with_inventory, seed::loader::replay},
     pnl::annotate_trade_profit_metadata,
-    sorting::sort_transactions_for_output,
+    sorting::{TradeRows, cash_key},
+    writer::beancount_writer::Ledger,
 };
 
-pub(crate) fn transform_records(
+/// Cash flows can be transformed immediately. Only a mapping with a symbol
+/// can introduce positions, whose timestamps must be sorted before conversion.
+pub(super) fn transform_records(
     provider: &dyn Provider,
-    mut raw_records: Vec<RawRecord>,
-    rule_engine: &RuleEngine,
-    provider_config: &ProviderConfig,
-    strict_mode: bool,
-    booking_method: Option<&str>,
-) -> ImporterResult<Vec<Transaction>> {
-    // Orders can be alphanumeric and rules can overwrite display metadata.
-    // For positions, sort by source timestamps with stable file order on ties.
-    let positions = raw_records.iter().any(|r| r.symbol.is_some());
-    if positions {
-        raw_records.sort_by_cached_key(|r| {
-            let commission = ["commissionDate", "commission_date", "entrustDate"]
-                .iter()
-                .find_map(|k| {
-                    r.extra
-                        .get(*k)
-                        .and_then(|s| super::sorting::parse_flexible_date(s))
-                });
-            (
-                r.date,
-                commission.unwrap_or(r.date.unwrap_or_default()),
-                r.executed_at,
-            )
-        });
-    }
-    let mut transactions = Vec::with_capacity(raw_records.len());
+    loaded: &LoadedConfig,
+    read: impl FnOnce(&mut dyn FnMut(RawRecord) -> ImporterResult<()>) -> ImporterResult<()>,
+) -> ImporterResult<Ledger> {
+    let engine = RuleEngine::new(&loaded.provider.rules, &loaded.global);
+    let mut ledger = Ledger::new(loaded.output.clone());
+    let mut inventory = None;
+    let mut cutoff = None;
+    let fifo = loaded
+        .output
+        .booking_method
+        .as_deref()
+        .is_none_or(|m| m.eq_ignore_ascii_case("FIFO"));
     let (mut ignored, mut failed) = (0, 0);
-    for (index, row) in raw_records.into_iter().enumerate() {
+    let mut index = 0;
+    let mut unmatched = Vec::new();
+    let mut transform = |row: RawRecord, positions: bool| {
+        index += 1;
         let line = if row.source_line == 0 {
-            index + 1
+            index
         } else {
             row.source_line
         };
-        match provider.transform(row, rule_engine, provider_config) {
-            Ok(Some(tx)) => transactions.push(tx),
+        let key = (!positions).then(|| cash_key(&row));
+        match provider.transform(row, &engine, &loaded.provider) {
+            Ok(Some(mut tx)) => {
+                // The first accepted transaction sets the seed cutoff, even if it
+                // is a transfer. Do not open seed ledgers for cash-only imports.
+                cutoff.get_or_insert(tx.date);
+                if tx
+                    .postings
+                    .iter()
+                    .any(|p| p.inferred_cost || p.cost.is_some())
+                {
+                    let split = matches!(tx.event(), Some(FinancialEvent::Split { .. }));
+                    let at_line = |e: ImporterError| ImporterError::Parse {
+                        line,
+                        message: e.to_string(),
+                    };
+                    if split && !fifo {
+                        return Err(at_line(ImporterError::Conversion(
+                            "stage=inventory split requires FIFO".into(),
+                        )));
+                    }
+                    if loaded.output.account_prefix.is_some() {
+                        for posting in &mut tx.postings {
+                            if let std::borrow::Cow::Owned(account) =
+                                loaded.output.render_account(&posting.account)
+                            {
+                                posting.account = account;
+                            }
+                        }
+                    }
+                    let trade = std::slice::from_mut(&mut tx);
+                    if fifo {
+                        let state = match &mut inventory {
+                            Some(state) => state,
+                            None => inventory.insert(replay(&loaded.seeds, cutoff)?),
+                        };
+                        resolve_inferred_cost_postings_with_inventory(trade, state)
+                            .map_err(at_line)?;
+                        unmatched.extend(state.unmatched.drain(..).map(|entry| (line, entry)));
+                    }
+                    if !split {
+                        annotate_trade_profit_metadata(trade).map_err(at_line)?;
+                    }
+                }
+                ledger.push(&tx, key).map_err(|e| {
+                    ImporterError::Io(e).with_context(format!("stage=render line={line}"))
+                })?;
+            }
             Ok(None) => ignored += 1,
             Err(error) => {
                 let error = ImporterError::Parse {
                     line,
                     message: format!("stage=transform provider={} {error}", provider.name()),
                 };
-                if strict_mode {
+                if loaded.reader.strict_mode {
                     return Err(error);
                 }
                 failed += 1;
                 warn!("{error}");
             }
         }
+        Ok(())
+    };
+    if loaded.mapping.symbol.is_some() {
+        let mut rows = TradeRows::default();
+        read(&mut |row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        for (row, positions) in rows.ordered() {
+            transform(row, positions)?;
+        }
+    } else {
+        read(&mut |row| transform(row, false))?;
     }
     info!(
         "stage=transform provider={} imported={} ignored={ignored} failed={failed}",
         provider.name(),
-        transactions.len()
+        ledger.count
     );
-    if transactions.is_empty() {
+    if ledger.count == 0 {
         return Err(ImporterError::Conversion(format!(
             "stage=transform no transactions to write, ignored={ignored} failed={failed}, check ignore rules and mapping"
         )));
     }
-    if !positions {
-        sort_transactions_for_output(&mut transactions);
+    info!(
+        "stage=inventory provider={} unmatched_postings={}",
+        provider.name(),
+        unmatched.len()
+    );
+    for (line, (date, commodity, rest)) in unmatched {
+        warn!(
+            "stage=inventory line={line} date={date} commodity={commodity} unmatched={rest} check inventory_seed_files"
+        );
     }
-    if transactions.iter().any(|tx| {
-        tx.postings
-            .iter()
-            .any(|p| p.inferred_cost || p.cost.is_some())
-    }) {
-        let method = booking_method.unwrap_or("FIFO");
-        if method.eq_ignore_ascii_case("FIFO") {
-            let mut inventory = load_seed_inventory_from_files(
-                &provider_config.inventory_seed_files,
-                &provider_config.inventory_seed_exclude_dirs,
-                transactions.first().map(|tx| tx.date),
-            )?;
-            resolve_inferred_cost_postings_with_inventory(&mut transactions, &mut inventory)?;
-        }
-        annotate_trade_profit_metadata(&mut transactions)?;
-    }
-    Ok(transactions)
+    Ok(ledger)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::model::transaction::Transaction;
     use chrono::NaiveDate;
 
     use crate::{
         error::{ImporterError, ImporterResult},
         interface::provider::Provider,
         model::{
-            config::{global::GlobalConfig, provider::ProviderConfig},
-            data::raw_record::RawRecord,
+            config::provider::ProviderConfig, data::raw_record::RawRecord,
             rule::rule_engine::RuleEngine,
-            transaction::Transaction,
         },
-        providers::shared::{CashflowTransformOptions, transform_cashflow_record},
+        providers::banks::ccb::CcbProvider,
     };
 
-    use super::transform_records;
+    use super::{Ledger, LoadedConfig};
 
-    /// 测试桩：任何 `transform` 调用都返回转换失败。
-    struct AlwaysFailProvider;
-
-    impl Provider for AlwaysFailProvider {
-        fn name(&self) -> &'static str {
-            "always-fail"
-        }
-
-        fn transform(
-            &self,
-            _record: RawRecord,
-            _rule_engine: &RuleEngine,
-            _config: &ProviderConfig,
-        ) -> ImporterResult<Option<Transaction>> {
-            Err(ImporterError::Conversion("mock failure".to_string()))
-        }
+    fn run(provider: &dyn Provider, rows: Vec<RawRecord>, strict: bool) -> ImporterResult<Ledger> {
+        let provider_config = ProviderConfig::default();
+        let mapping = Default::default();
+        let loaded = LoadedConfig {
+            reader: crate::runtime::reader::tabular::TabularRecordReader::prepare(
+                &provider_config,
+                strict,
+                &mapping,
+                None,
+            )?,
+            global: Default::default(),
+            provider: provider_config,
+            output: Default::default(),
+            mapping,
+            seeds: Default::default(),
+            files: Default::default(),
+        };
+        super::transform_records(provider, &loaded, |emit| {
+            rows.into_iter().try_for_each(emit)
+        })
     }
 
-    /// 测试桩：任何 `transform` 调用都返回固定成功交易。
-    struct AlwaysPassProvider;
+    /// 测试桩：按参数选择固定的转换失败或固定的成功交易。
+    struct StubProvider(bool);
 
-    impl Provider for AlwaysPassProvider {
+    impl Provider for StubProvider {
         fn name(&self) -> &'static str {
-            "always-pass"
+            "stub"
         }
 
         fn transform(
@@ -149,6 +194,9 @@ mod tests {
             _rule_engine: &RuleEngine,
             _config: &ProviderConfig,
         ) -> ImporterResult<Option<Transaction>> {
+            if !self.0 {
+                return Err(ImporterError::Conversion("mock failure".to_string()));
+            }
             Ok(Some(Transaction::new(
                 NaiveDate::from_ymd_opt(2025, 1, 1).expect("valid date"),
                 "ok",
@@ -156,100 +204,37 @@ mod tests {
         }
     }
 
-    /// 测试桩：使用现金流转换逻辑，保留缺日期记录的 strict/non-strict 语义。
-    struct CashflowProvider;
-
-    impl Provider for CashflowProvider {
-        fn name(&self) -> &'static str {
-            "ccb-test"
-        }
-
-        fn transform(
-            &self,
-            record: RawRecord,
-            rule_engine: &RuleEngine,
-            config: &ProviderConfig,
-        ) -> ImporterResult<Option<Transaction>> {
-            transform_cashflow_record(
-                "ccb",
-                "建设银行",
-                CashflowTransformOptions {
-                    default_asset_fallback: "Assets:CCB",
-                },
-                record,
-                rule_engine,
-                config,
-            )
-        }
-    }
-
     #[test]
     fn strict_mode_returns_error_on_transform_failure() {
-        let provider = AlwaysFailProvider;
+        let provider = StubProvider(false);
         let records = vec![RawRecord::new()];
-        let global = GlobalConfig::default();
-        let rule_engine = RuleEngine::new(&[], &global);
-        let provider_config = ProviderConfig::default();
 
-        let result = transform_records(
-            &provider,
-            records,
-            &rule_engine,
-            &provider_config,
-            true,
-            None,
-        );
+        let result = run(&provider, records, true);
         assert!(result.is_err());
     }
 
     #[test]
     fn non_strict_mode_rejects_total_failure() {
-        let provider = AlwaysFailProvider;
+        let provider = StubProvider(false);
         let records = vec![RawRecord::new()];
-        let global = GlobalConfig::default();
-        let rule_engine = RuleEngine::new(&[], &global);
-        let provider_config = ProviderConfig::default();
 
-        assert!(
-            transform_records(
-                &provider,
-                records,
-                &rule_engine,
-                &provider_config,
-                false,
-                None
-            )
-            .is_err()
-        );
+        assert!(run(&provider, records, false).is_err());
     }
 
     #[test]
     fn transform_pipeline_keeps_successful_records() {
-        let provider = AlwaysPassProvider;
+        let provider = StubProvider(true);
         let records = vec![RawRecord::new(), RawRecord::new()];
-        let global = GlobalConfig::default();
-        let rule_engine = RuleEngine::new(&[], &global);
-        let provider_config = ProviderConfig::default();
 
-        let result = transform_records(
-            &provider,
-            records,
-            &rule_engine,
-            &provider_config,
-            true,
-            None,
-        )
-        .expect("transform should succeed");
+        let result = run(&provider, records, true).expect("transform should succeed");
 
-        assert_eq!(result.len(), 2);
+        assert_eq!(result.count, 2);
     }
 
     #[test]
     fn multi_column_missing_date_row_keeps_strict_and_non_strict_transform_semantics() {
-        let provider = CashflowProvider;
-        let global = GlobalConfig::default();
-        let rule_engine = RuleEngine::new(&[], &global);
-        let provider_config = ProviderConfig::default();
+        // 使用实际现金流转换逻辑，保留缺日期记录的 strict/non-strict 语义。
+        let provider = CcbProvider;
 
         let mut valid = RawRecord::new();
         valid.date = NaiveDate::from_ymd_opt(2026, 3, 1);
@@ -265,26 +250,13 @@ mod tests {
             .insert("channel".to_string(), "手机银行".to_string());
         missing_date.source_line = 8;
 
-        let strict_error = transform_records(
-            &provider,
-            vec![valid.clone(), missing_date.clone()],
-            &rule_engine,
-            &provider_config,
-            true,
-            None,
-        )
-        .expect_err("strict mode must still reject a multi-column row without a date");
+        let strict_error = run(&provider, vec![valid.clone(), missing_date.clone()], true)
+            .err()
+            .expect("strict mode must still reject a multi-column row without a date");
         assert!(strict_error.to_string().contains("Missing date"));
 
-        let non_strict_transactions = transform_records(
-            &provider,
-            vec![valid, missing_date],
-            &rule_engine,
-            &provider_config,
-            false,
-            None,
-        )
-        .expect("non-strict mode should warn and retain the valid transaction");
-        assert_eq!(non_strict_transactions.len(), 1);
+        let non_strict_transactions = run(&provider, vec![valid, missing_date], false)
+            .expect("non-strict mode should warn and retain the valid transaction");
+        assert_eq!(non_strict_transactions.count, 1);
     }
 }

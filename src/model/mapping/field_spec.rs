@@ -155,6 +155,7 @@ impl FieldSpec {
 /// assert_eq!(spec.default.as_deref(), Some("0"));
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetailedFieldSpec {
     /// 源数据中的列名。
     pub column: String,

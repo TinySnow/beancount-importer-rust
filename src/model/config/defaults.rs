@@ -16,21 +16,27 @@ use serde::{Deserialize, Serialize};
 
 /// 通用默认字段分组。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CommonDefaultsConfig {
     /// 默认资产账户。
-    #[serde(default)]
     pub asset_account: Option<String>,
 
     /// 默认支出账户。
-    #[serde(default)]
     pub expense_account: Option<String>,
 
     /// 默认收入账户。
-    #[serde(default)]
     pub income_account: Option<String>,
 
     /// 默认币种。
-    #[serde(default)]
     pub currency: Option<String>,
+}
+
+impl CommonDefaultsConfig {
+    pub(super) fn currency(&self) -> Option<String> {
+        self.currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    }
 }

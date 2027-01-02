@@ -18,36 +18,57 @@ use crate::model::{
 };
 
 use super::mapper::normalize_cell_value;
-use crate::runtime::reader::tabular::{
-    TabularRecordReader,
-    table::{RowData, TabularData},
-};
+use crate::runtime::reader::tabular::{RowData, TabularRecordReader};
+
+fn column(name: &str) -> Option<FieldSpec> {
+    Some(FieldSpec::Simple(name.to_owned()))
+}
+
+// Feed synthetic rows through the same iterator as CSV and workbooks.
+fn sample(
+    strict: bool,
+    mapping: Option<&FieldMapping>,
+    format: &str,
+    headers: &[&str],
+    rows: &[(usize, &[&str])],
+) -> crate::error::ImporterResult<Vec<crate::model::data::raw_record::RawRecord>> {
+    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, strict);
+    let strings = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut rows = rows.iter();
+    let mut records = Vec::new();
+    reader.map_rows(
+        format,
+        &strings(headers),
+        mapping,
+        |row| {
+            let Some(&(line_no, values)) = rows.next() else {
+                return Ok(false);
+            };
+            *row = RowData {
+                line_no,
+                cells: strings(values),
+            };
+            Ok(true)
+        },
+        &mut |record| {
+            records.push(record);
+            Ok(())
+        },
+    )?;
+    Ok(records)
+}
 
 #[test]
 fn strict_mode_fails_on_field_count_mismatch() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec!["A".to_string(), "B".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["value".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let result = reader.map_table_to_records(table, None);
+    let result = sample(true, None, "CSV", &["A", "B"], &[(2, &["value"])]);
     assert!(
         result.is_err(),
         "strict mode should fail on field count mismatch"
     );
 }
 
-#[test]
-fn strict_mode_fails_on_mapping_error() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
-
-    let mapping = FieldMapping {
+fn invalid_extraction() -> FieldMapping {
+    FieldMapping {
         payee: Some(FieldSpec::Detailed(DetailedFieldSpec {
             column: "A".to_string(),
             default: None,
@@ -55,49 +76,22 @@ fn strict_mode_fails_on_mapping_error() {
             regex_extract: Some("(".to_string()),
         })),
         ..FieldMapping::default()
-    };
+    }
+}
 
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec!["A".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["value".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
+#[test]
+fn strict_mode_fails_on_mapping_error() {
+    let mapping = invalid_extraction();
 
-    let result = reader.map_table_to_records(table, Some(&mapping));
+    let result = sample(true, Some(&mapping), "CSV", &["A"], &[(2, &["value"])]);
     assert!(result.is_err(), "strict mode should fail on mapping error");
 }
 
 #[test]
 fn invalid_regex_is_a_configuration_error_even_in_non_strict_mode() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
+    let mapping = invalid_extraction();
 
-    let mapping = FieldMapping {
-        payee: Some(FieldSpec::Detailed(DetailedFieldSpec {
-            column: "A".to_string(),
-            default: None,
-            transform: None,
-            regex_extract: Some("(".to_string()),
-        })),
-        ..FieldMapping::default()
-    };
-
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec!["A".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["value".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let error = reader
-        .map_table_to_records(table, Some(&mapping))
-        .unwrap_err();
+    let error = sample(false, Some(&mapping), "CSV", &["A"], &[(2, &["value"])]).unwrap_err();
     assert!(error.to_string().contains("invalid regex_extract"));
 }
 
@@ -112,29 +106,22 @@ fn normalizes_excel_equals_quoted_literals() {
 
 #[test]
 fn maps_amount_and_extra_fields_after_excel_literal_normalization() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mut mapping = FieldMapping {
-        amount: Some(FieldSpec::Simple("amount".to_string())),
+        amount: column("amount"),
         ..FieldMapping::default()
     };
     mapping
         .extra_fields
         .insert("productAccount".to_string(), "product".to_string());
 
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec!["amount".to_string(), "product".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["=\"0.00\"".to_string(), "=\"240599141221\"".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    let records = sample(
+        false,
+        Some(&mapping),
+        "CSV",
+        &["amount", "product"],
+        &[(2, &["=\"0.00\"", "=\"240599141221\""])],
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].amount, Some(Decimal::new(0, 2)));
     assert_eq!(
@@ -145,27 +132,20 @@ fn maps_amount_and_extra_fields_after_excel_literal_normalization() {
 
 #[test]
 fn parses_excel_serial_date_for_date_field() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("金额(元)".to_string())),
+        date: column("交易时间"),
+        amount: column("金额(元)"),
         ..FieldMapping::default()
     };
 
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec!["交易时间".to_string(), "金额(元)".to_string()],
-        rows: vec![RowData {
-            line_no: 19,
-            cells: vec!["46110.56767361111".to_string(), "0.03".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    let records = sample(
+        false,
+        Some(&mapping),
+        "XLSX",
+        &["交易时间", "金额(元)"],
+        &[(19, &["46110.56767361111", "0.03"])],
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].date,
@@ -176,65 +156,61 @@ fn parses_excel_serial_date_for_date_field() {
 
 #[test]
 fn infers_date_amount_direction_and_payee_from_ccb_split_columns() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     // 模拟旧映射列名与新网银导出列名不一致的场景。
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("交易金额".to_string())),
-        payee: Some(FieldSpec::Simple("交易对方".to_string())),
-        transaction_type: Some(FieldSpec::Simple("收/支".to_string())),
-        narration: Some(FieldSpec::Simple("摘要".to_string())),
+        date: column("交易时间"),
+        amount: column("交易金额"),
+        payee: column("交易对方"),
+        transaction_type: column("收/支"),
+        narration: column("摘要"),
         date_formats: vec!["%Y-%m-%d".to_string()],
         ..FieldMapping::default()
     };
 
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec![
-            "记账日".to_string(),
-            "交易日期".to_string(),
-            "交易时间".to_string(),
-            "支出".to_string(),
-            "收入".to_string(),
-            "币种".to_string(),
-            "摘要".to_string(),
-            "对方户名".to_string(),
+    let records = sample(
+        false,
+        Some(&mapping),
+        "XLSX",
+        &[
+            "记账日",
+            "交易日期",
+            "交易时间",
+            "支出",
+            "收入",
+            "币种",
+            "摘要",
+            "对方户名",
         ],
-        rows: vec![
-            RowData {
-                line_no: 10,
-                cells: vec![
-                    "2026-03-29".to_string(),
-                    "2026-03-29".to_string(),
-                    "10:21:03".to_string(),
-                    "35.20".to_string(),
-                    "".to_string(),
-                    "CNY".to_string(),
-                    "餐饮消费".to_string(),
-                    "某商户".to_string(),
+        &[
+            (
+                10,
+                &[
+                    "2026-03-29",
+                    "2026-03-29",
+                    "10:21:03",
+                    "35.20",
+                    "",
+                    "CNY",
+                    "餐饮消费",
+                    "某商户",
                 ],
-            },
-            RowData {
-                line_no: 11,
-                cells: vec![
-                    "2026-03-30".to_string(),
-                    "2026-03-30".to_string(),
-                    "08:00:00".to_string(),
-                    "".to_string(),
-                    "100.00".to_string(),
-                    "CNY".to_string(),
-                    "工资入账".to_string(),
-                    "公司账户".to_string(),
+            ),
+            (
+                11,
+                &[
+                    "2026-03-30",
+                    "2026-03-30",
+                    "08:00:00",
+                    "",
+                    "100.00",
+                    "CNY",
+                    "工资入账",
+                    "公司账户",
                 ],
-            },
+            ),
         ],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 2);
 
     assert_eq!(records[0].date, NaiveDate::from_ymd_opt(2026, 3, 29));
@@ -251,56 +227,52 @@ fn infers_date_amount_direction_and_payee_from_ccb_split_columns() {
 
 #[test]
 fn infers_amount_and_direction_from_icbc_ledger_split_columns() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     // 模拟工行“记账金额(收入/支出)”拆列，无独立收支标识列。
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易日期".to_string())),
-        narration: Some(FieldSpec::Simple("摘要".to_string())),
+        date: column("交易日期"),
+        narration: column("摘要"),
         date_formats: vec!["%Y-%m-%d".to_string()],
         ..FieldMapping::default()
     };
 
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec![
-            "交易日期".to_string(),
-            "摘要".to_string(),
-            "记账金额(收入)".to_string(),
-            "记账金额(支出)".to_string(),
-            "记账币种".to_string(),
-            "对方户名".to_string(),
+    let records = sample(
+        false,
+        Some(&mapping),
+        "CSV",
+        &[
+            "交易日期",
+            "摘要",
+            "记账金额(收入)",
+            "记账金额(支出)",
+            "记账币种",
+            "对方户名",
         ],
-        rows: vec![
-            RowData {
-                line_no: 2,
-                cells: vec![
-                    "2026-03-29".to_string(),
-                    "财付通转账".to_string(),
-                    "2.77".to_string(),
-                    "".to_string(),
-                    "人民币".to_string(),
-                    "财付通支付科技有限公司".to_string(),
+        &[
+            (
+                2,
+                &[
+                    "2026-03-29",
+                    "财付通转账",
+                    "2.77",
+                    "",
+                    "人民币",
+                    "财付通支付科技有限公司",
                 ],
-            },
-            RowData {
-                line_no: 3,
-                cells: vec![
-                    "2026-03-29".to_string(),
-                    "消费".to_string(),
-                    "".to_string(),
-                    "2,010.00".to_string(),
-                    "人民币".to_string(),
-                    "支付宝（中国）网络技术有限公司".to_string(),
+            ),
+            (
+                3,
+                &[
+                    "2026-03-29",
+                    "消费",
+                    "",
+                    "2,010.00",
+                    "人民币",
+                    "支付宝（中国）网络技术有限公司",
                 ],
-            },
+            ),
         ],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 2);
 
     assert_eq!(records[0].amount, Some(dec!(2.77)));
@@ -320,52 +292,24 @@ fn infers_amount_and_direction_from_icbc_ledger_split_columns() {
 
 #[test]
 fn infers_amount_and_direction_from_dzccb_inout_columns() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易日期".to_string())),
-        narration: Some(FieldSpec::Simple("交易摘要".to_string())),
+        date: column("交易日期"),
+        narration: column("交易摘要"),
         date_formats: vec!["%Y-%m-%d".to_string()],
         ..FieldMapping::default()
     };
 
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec![
-            "交易日期".to_string(),
-            "出账金额".to_string(),
-            "入账金额".to_string(),
-            "交易摘要".to_string(),
-            "对方户名".to_string(),
+    let records = sample(
+        false,
+        Some(&mapping),
+        "XLSX",
+        &["交易日期", "出账金额", "入账金额", "交易摘要", "对方户名"],
+        &[
+            (2, &["2026-03-06", "2000.00", "", "跨行转出", "某对手A"]),
+            (3, &["2026-03-19", "", "8000.00", "跨行转入", "某对手B"]),
         ],
-        rows: vec![
-            RowData {
-                line_no: 2,
-                cells: vec![
-                    "2026-03-06".to_string(),
-                    "2000.00".to_string(),
-                    "".to_string(),
-                    "跨行转出".to_string(),
-                    "某对手A".to_string(),
-                ],
-            },
-            RowData {
-                line_no: 3,
-                cells: vec![
-                    "2026-03-19".to_string(),
-                    "".to_string(),
-                    "8000.00".to_string(),
-                    "跨行转入".to_string(),
-                    "某对手B".to_string(),
-                ],
-            },
-        ],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 2);
 
     assert_eq!(records[0].amount, Some(dec!(2000.00)));
@@ -385,11 +329,9 @@ fn infers_amount_and_direction_from_dzccb_inout_columns() {
 
 #[test]
 fn keeps_explicit_type_extra_without_overwrite() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mut mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易日期".to_string())),
-        narration: Some(FieldSpec::Simple("摘要".to_string())),
+        date: column("交易日期"),
+        narration: column("摘要"),
         date_formats: vec!["%Y-%m-%d".to_string()],
         ..FieldMapping::default()
     };
@@ -397,31 +339,20 @@ fn keeps_explicit_type_extra_without_overwrite() {
         .extra_fields
         .insert("type".to_string(), "业务方向".to_string());
 
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec![
-            "交易日期".to_string(),
-            "摘要".to_string(),
-            "业务方向".to_string(),
-            "记账金额(收入)".to_string(),
-            "记账金额(支出)".to_string(),
+    let records = sample(
+        false,
+        Some(&mapping),
+        "CSV",
+        &[
+            "交易日期",
+            "摘要",
+            "业务方向",
+            "记账金额(收入)",
+            "记账金额(支出)",
         ],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec![
-                "2026-03-29".to_string(),
-                "财付通转账".to_string(),
-                "手工方向".to_string(),
-                "2.77".to_string(),
-                "".to_string(),
-            ],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+        &[(2, &["2026-03-29", "财付通转账", "手工方向", "2.77", ""])],
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].extra.get("type").map(String::as_str),
@@ -431,11 +362,9 @@ fn keeps_explicit_type_extra_without_overwrite() {
 
 #[test]
 fn normalizes_pay_time_from_excel_serial_extra_field() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mut mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("金额".to_string())),
+        date: column("交易时间"),
+        amount: column("金额"),
         date_formats: vec!["%Y-%m-%d %H:%M:%S".to_string()],
         ..FieldMapping::default()
     };
@@ -443,19 +372,14 @@ fn normalizes_pay_time_from_excel_serial_extra_field() {
         .extra_fields
         .insert("payTime".to_string(), "交易时间".to_string());
 
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec!["交易时间".to_string(), "金额".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["46110.5".to_string(), "10".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    let records = sample(
+        false,
+        Some(&mapping),
+        "XLSX",
+        &["交易时间", "金额"],
+        &[(2, &["46110.5", "10"])],
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].extra.get("payTime").map(String::as_str),
@@ -465,11 +389,9 @@ fn normalizes_pay_time_from_excel_serial_extra_field() {
 
 #[test]
 fn normalizes_pay_time_from_datetime_text_extra_field() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
-
     let mut mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("金额".to_string())),
+        date: column("交易时间"),
+        amount: column("金额"),
         date_formats: vec!["%Y-%m-%d %H:%M:%S".to_string()],
         ..FieldMapping::default()
     };
@@ -477,19 +399,14 @@ fn normalizes_pay_time_from_datetime_text_extra_field() {
         .extra_fields
         .insert("payTime".to_string(), "交易时间".to_string());
 
-    let table = TabularData {
-        source_name: "CSV",
-        headers: vec!["交易时间".to_string(), "金额".to_string()],
-        rows: vec![RowData {
-            line_no: 2,
-            cells: vec!["2026-03-06 14:37:15".to_string(), "10".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping should succeed");
+    let records = sample(
+        false,
+        Some(&mapping),
+        "CSV",
+        &["交易时间", "金额"],
+        &[(2, &["2026-03-06 14:37:15", "10"])],
+    )
+    .expect("mapping should succeed");
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].extra.get("payTime").map(String::as_str),
@@ -500,42 +417,25 @@ fn normalizes_pay_time_from_datetime_text_extra_field() {
 #[test]
 fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("交易金额".to_string())),
+        date: column("交易时间"),
+        amount: column("交易金额"),
         date_formats: vec!["%Y-%m-%d %H:%M:%S".to_string()],
         ..FieldMapping::default()
     };
 
     for strict_mode in [false, true] {
-        let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, strict_mode);
-        let table = TabularData {
-            source_name: "XLSX",
-            headers: vec![
-                "交易时间".to_string(),
-                "交易金额".to_string(),
-                "备注".to_string(),
-            ],
-            rows: vec![
-                RowData {
-                    line_no: 7,
-                    cells: vec![
-                        "2026-03-01 10:00:00".to_string(),
-                        "520.00".to_string(),
-                        "交易成功".to_string(),
-                    ],
-                },
+        let records = sample(
+            strict_mode,
+            Some(&mapping),
+            "XLSX",
+            &["交易时间", "交易金额", "备注"],
+            &[
+                (7, &["2026-03-01 10:00:00", "520.00", "交易成功"]),
                 // calamine may trim trailing empty cells from this footer row.
-                RowData {
-                    line_no: 9,
-                    cells: vec!["以上数据仅供参考|具体内容请以柜台为准".to_string()],
-                },
+                (9, &["以上数据仅供参考|具体内容请以柜台为准"]),
             ],
-            pre_parse_errors: 0,
-        };
-
-        let records = reader
-            .map_table_to_records(table, Some(&mapping))
-            .expect("footer should be ignored in either strictness mode");
+        )
+        .expect("footer should be ignored in either strictness mode");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].source_line, 7);
     }
@@ -543,25 +443,19 @@ fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
 
 #[test]
 fn amount_without_date_is_not_treated_as_a_footer() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("交易金额".to_string())),
+        date: column("交易时间"),
+        amount: column("交易金额"),
         ..FieldMapping::default()
     };
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec!["交易时间".to_string(), "交易金额".to_string()],
-        rows: vec![RowData {
-            line_no: 8,
-            cells: vec!["".to_string(), "520.00".to_string()],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("mapping stage should retain the row for transform validation");
+    let records = sample(
+        true,
+        Some(&mapping),
+        "XLSX",
+        &["交易时间", "交易金额"],
+        &[(8, &["", "520.00"])],
+    )
+    .expect("mapping stage should retain the row for transform validation");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].amount, Some(dec!(520.00)));
     assert_eq!(records[0].date, None);
@@ -569,36 +463,20 @@ fn amount_without_date_is_not_treated_as_a_footer() {
 
 #[test]
 fn multi_column_without_date_or_amount_is_not_silently_filtered() {
-    let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
     let mapping = FieldMapping {
-        date: Some(FieldSpec::Simple("交易时间".to_string())),
-        amount: Some(FieldSpec::Simple("交易金额".to_string())),
-        narration: Some(FieldSpec::Simple("摘要".to_string())),
+        date: column("交易时间"),
+        amount: column("交易金额"),
+        narration: column("摘要"),
         ..FieldMapping::default()
     };
-    let table = TabularData {
-        source_name: "XLSX",
-        headers: vec![
-            "交易时间".to_string(),
-            "交易金额".to_string(),
-            "摘要".to_string(),
-            "渠道".to_string(),
-        ],
-        rows: vec![RowData {
-            line_no: 8,
-            cells: vec![
-                "".to_string(),
-                "".to_string(),
-                "中段说明".to_string(),
-                "手机银行".to_string(),
-            ],
-        }],
-        pre_parse_errors: 0,
-    };
-
-    let records = reader
-        .map_table_to_records(table, Some(&mapping))
-        .expect("multi-column row should retain the original mapping behavior");
+    let records = sample(
+        true,
+        Some(&mapping),
+        "XLSX",
+        &["交易时间", "交易金额", "摘要", "渠道"],
+        &[(8, &["", "", "中段说明", "手机银行"])],
+    )
+    .expect("multi-column row should retain the original mapping behavior");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].date, None);
     assert_eq!(records[0].amount, None);

@@ -2,10 +2,7 @@ use std::path::{Path, PathBuf};
 
 use log::{info, warn};
 
-use crate::{
-    error::{ImporterError, ImporterResult},
-    model::config::global::GlobalConfig,
-};
+use crate::{error::ImporterResult, model::config::global::GlobalConfig};
 
 use super::yaml::load_yaml_file;
 
@@ -15,28 +12,13 @@ use super::yaml::load_yaml_file;
 pub(super) fn load_global_config(
     path: Option<&Path>,
 ) -> ImporterResult<(GlobalConfig, Option<PathBuf>)> {
-    if let Some(path) = path {
-        if !path.exists() {
-            return Err(ImporterError::Config(format!(
-                "Global config path not found: {}",
-                path.display()
-            )));
-        }
-
-        info!("Loading global config: {}", path.display());
-        let mut config: GlobalConfig = load_yaml_file(path, "global config")?;
-        config.normalize_default_group();
-        return Ok((config, Some(path.to_path_buf())));
+    let file = path.unwrap_or_else(|| Path::new("config/global.yml"));
+    if path.is_none() && !file.try_exists()? {
+        warn!("stage=config global=defaults");
+        return Ok((GlobalConfig::default(), None));
     }
-
-    let fallback_path = PathBuf::from("config/global.yml");
-    if fallback_path.exists() {
-        info!("Loading global config: {}", fallback_path.display());
-        let mut config: GlobalConfig = load_yaml_file(&fallback_path, "global config")?;
-        config.normalize_default_group();
-        return Ok((config, Some(fallback_path)));
-    }
-
-    warn!("Global config file not found, using built-in defaults");
-    Ok((GlobalConfig::default(), None))
+    info!("stage=config global={}", file.display());
+    let mut config: GlobalConfig = load_yaml_file(file, "global config")?;
+    config.normalize_default_group();
+    Ok((config, Some(file.to_owned())))
 }

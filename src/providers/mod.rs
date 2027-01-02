@@ -17,7 +17,7 @@ macro_rules! cashflow_provider {
                     config::provider::ProviderConfig, data::raw_record::RawRecord,
                     rule::rule_engine::RuleEngine, transaction::Transaction,
                 },
-                providers::shared::{CashflowTransformOptions, transform_cashflow_record},
+                providers::shared::transform_cashflow_record,
             };
 
             pub struct $ty;
@@ -38,16 +38,7 @@ macro_rules! cashflow_provider {
                     rules: &RuleEngine,
                     config: &ProviderConfig,
                 ) -> ImporterResult<Option<Transaction>> {
-                    transform_cashflow_record(
-                        self.name(),
-                        self.display_name(),
-                        CashflowTransformOptions {
-                            default_asset_fallback: $asset,
-                        },
-                        record,
-                        rules,
-                        config,
-                    )
+                    transform_cashflow_record(self, $asset, record, rules, config)
                 }
             }
         }

@@ -1,93 +1,105 @@
-//! seed 文件解析器。
-//!
-//! 本模块将 seed 文本行解析为结构化结果，供库存加载器回放持仓变化。
-//! 解析范围聚焦于：
-//! - 交易头日期行；
-//! - 过账行的账户、数量、商品；
-//! - 可选的成本表达式 `{number currency[, date][, "label"]}`。
-
-use regex::Regex;
-use rust_decimal::Decimal;
-use std::sync::LazyLock as Lazy;
-
+//! Minimal seed grammar. Never interpret a malformed cost as a FIFO wildcard.
 use crate::model::account::cost::Cost;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
 
-/// seed 文件中过账行的结构化结果。
-#[derive(Debug)]
 pub(super) struct ParsedSeedPosting {
-    /// 过账账户名，例如 `Assets:Invest:Broker:Securities`。
     pub(super) account: String,
-    /// 过账数量，正数表示买入，负数表示卖出。
     pub(super) quantity: Decimal,
-    /// 商品代码（或证券代码）。
     pub(super) commodity: String,
-    /// 可选成本信息；无成本表达式时为 `None`。
     pub(super) cost: Option<Cost>,
 }
 
-/// 解析 seed 文件中的交易头日期。
-///
-/// 支持形如 `YYYY-MM-DD *` 或 `YYYY-MM-DD !` 的行，返回解析出的交易日期。
-pub(super) fn parse_seed_transaction_date(line: &str) -> Option<chrono::NaiveDate> {
-    static TX_DATE_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"^(?P<date>\d{4}-\d{2}-\d{2})\s+[*!]").expect("valid tx date regex")
-    });
-
-    let caps = TX_DATE_RE.captures(line.trim())?;
-    chrono::NaiveDate::parse_from_str(caps.name("date")?.as_str(), "%Y-%m-%d").ok()
+pub(super) fn parse_seed_transaction_date(line: &str) -> Option<NaiveDate> {
+    let mut fields = line.split_whitespace();
+    let date = fields.next()?;
+    match fields.next()? {
+        "*" | "!" | "txn" => date.parse().ok(),
+        _ => None,
+    }
 }
 
-/// 解析 seed 文件中的过账行，可选解析成本表达式。
-pub(super) fn parse_seed_posting_line(line: &str) -> Option<ParsedSeedPosting> {
-    static POSTING_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(
-            r#"^\s{2,}(?:[*!]\s+)?(?P<account>[^\s:]+:\S+)\s+(?P<number>[+-]?\d+(?:\.\d+)?)\s+(?P<commodity>[A-Za-z0-9_.-]+)(?:\s+\{(?P<cost>[^}]*)\})?"#,
-        )
-        .expect("valid posting regex")
-    });
+fn symbol(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+}
 
-    let caps = POSTING_RE.captures(line)?;
-    let account = caps.name("account")?.as_str().to_string();
-    let quantity = Decimal::from_str_exact(caps.name("number")?.as_str()).ok()?;
-    let commodity = caps.name("commodity")?.as_str().to_string();
-    let cost = caps
-        .name("cost")
-        .and_then(|raw| parse_seed_cost(raw.as_str()));
-
-    Some(ParsedSeedPosting {
-        account,
+pub(super) fn parse_seed_posting_line(
+    line: &str,
+) -> Result<Option<ParsedSeedPosting>, &'static str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix(['*', '!']).unwrap_or(line).trim_start();
+    let Some((account, rest)) = line.split_once(char::is_whitespace) else {
+        return Ok(None);
+    };
+    if !account.contains(':') || account.ends_with(':') || account.starts_with(';') {
+        return Ok(None);
+    }
+    let rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with(';') {
+        return Ok(None);
+    }
+    let (units, rest) = rest
+        .split_once(char::is_whitespace)
+        .ok_or("missing seed commodity")?;
+    let quantity = Decimal::from_str_exact(units).map_err(|_| "invalid seed quantity")?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '{' | '@' | ';'))
+        .unwrap_or(rest.len());
+    let (commodity, tail) = rest.split_at(end);
+    if !symbol(commodity) {
+        return Err("invalid seed commodity");
+    }
+    let mut tail = tail.trim_start();
+    let mut cost = None;
+    if let Some(raw) = tail.strip_prefix('{') {
+        let (basis, rest) = raw.split_once('}').ok_or("unclosed cost")?;
+        tail = rest.trim_start();
+        if !basis.trim().is_empty() {
+            cost = Some(parse_seed_cost(basis).ok_or("invalid cost")?);
+        }
+    }
+    if !tail.is_empty() && !tail.starts_with(['@', ';']) {
+        return Err("unsupported position suffix");
+    }
+    Ok(Some(ParsedSeedPosting {
+        account: account.into(),
         quantity,
-        commodity,
+        commodity: commodity.into(),
         cost,
-    })
+    }))
 }
 
-/// 解析成本表达式：`number currency[, date][, "label"]`。
-///
-/// 解析规则：
-/// - `number` 与 `currency` 为必填；
-/// - 缺省日期仅在买入时回填；
-/// - `label` 可选，格式为双引号字符串。
 fn parse_seed_cost(raw: &str) -> Option<Cost> {
-    static COST_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(
-            r#"^\s*(?P<number>[+-]?\d+(?:\.\d+)?)\s+(?P<currency>[A-Za-z0-9_.-]+)(?:,\s*(?P<date>\d{4}-\d{2}-\d{2}))?(?:,\s*\"(?P<label>[^\"]*)\")?\s*$"#,
-        )
-        .expect("valid cost regex")
-    });
-
-    let caps = COST_RE.captures(raw.trim())?;
-    let number = Decimal::from_str_exact(caps.name("number")?.as_str()).ok()?;
-    let currency = caps.name("currency")?.as_str().to_string();
+    let (price, rest) = raw
+        .split_once(',')
+        .map_or((raw, None), |(p, r)| (p, Some(r.trim())));
+    let mut fields = price.split_whitespace();
+    let number = Decimal::from_str_exact(fields.next()?).ok()?;
+    let currency = fields.next()?;
+    if number < Decimal::ZERO || !symbol(currency) || fields.next().is_some() {
+        return None;
+    }
     let mut cost = Cost::new(number, currency);
-
-    if let Some(date_match) = caps.name("date") {
-        cost.date = Some(chrono::NaiveDate::parse_from_str(date_match.as_str(), "%Y-%m-%d").ok()?);
+    let mut label = rest;
+    if let Some(raw) = rest
+        && !raw.starts_with('"')
+    {
+        let (date, remaining) = raw
+            .split_once(',')
+            .map_or((raw, None), |(d, r)| (d, Some(r.trim())));
+        cost.date = Some(date.trim().parse().ok()?);
+        label = remaining;
     }
-
-    if let Some(label_match) = caps.name("label") {
-        cost.label = Some(label_match.as_str().to_string());
+    if let Some(value) = label {
+        let text = value.strip_prefix('"')?.strip_suffix('"')?;
+        if text.contains('"') {
+            return None;
+        }
+        cost.label = Some(text.to_owned());
     }
-
     Some(cost)
 }

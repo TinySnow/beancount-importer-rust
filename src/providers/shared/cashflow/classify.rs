@@ -14,23 +14,10 @@ use rust_decimal::Decimal;
 /// 该“正数即支出”的约定与当前导入源数据语义一致：
 /// 原始记录常以“绝对金额 + 方向字段”表达流水，而非借贷记账符号。
 pub(super) fn infer_is_expense(direction: Option<&str>, amount: Decimal) -> bool {
-    if let Some(raw) = direction {
-        let normalized = raw.to_ascii_lowercase();
-        if raw.contains("支出") || raw.contains("转出") {
-            return true;
-        }
-        if raw.contains("收入") || raw.contains("转入") {
-            return false;
-        }
-        if normalized.contains("expense") || normalized.contains("out") {
-            return true;
-        }
-        if normalized.contains("income") || normalized.contains("in") {
-            return false;
-        }
-    }
-
-    amount > Decimal::ZERO
+    use crate::model::data::raw_record::CashflowDirection;
+    direction
+        .and_then(CashflowDirection::parse)
+        .map_or(amount > Decimal::ZERO, |v| v == CashflowDirection::Expense)
 }
 
 #[cfg(test)]

@@ -19,11 +19,20 @@
 //!
 
 use beancount_importer_rust::{app, runtime::cli::Cli};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match app(Cli::parse()) {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    if matches.value_source("config") == Some(ValueSource::CommandLine) && !cli.config.is_file() {
+        eprintln!(
+            "Error: stage=config missing --config {}",
+            cli.config.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    match app(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");

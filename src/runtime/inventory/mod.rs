@@ -13,7 +13,7 @@
 //! - [`lot_apply`]：将匹配结果应用到交易分录；
 //! - [`seed`]：从外部 Beancount 文件回放历史库存。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 
@@ -33,7 +33,7 @@ mod tests;
 /// 一个 lot 表示某次买入后尚未被卖出消费的剩余数量及其成本信息。
 #[derive(Debug, Clone)]
 pub(super) struct InventoryLot {
-    /// 当前 lot 剩余可用数量，始终为正值。
+    /// 当前 lot 剩余可用数量，为零时等待 FIFO 队首清理。
     pub(super) remaining: Decimal,
     /// 当前 lot 的成本信息，用于后续卖出分录补全成本。
     pub(super) cost: Cost,
@@ -45,7 +45,9 @@ pub(super) struct InventoryLot {
 #[derive(Debug, Default)]
 pub(crate) struct InventoryState {
     /// 按 `(账户, 商品)` 分组的库存 lot 队列。
-    pub(super) lots: HashMap<(String, String), VecDeque<InventoryLot>>,
+    lots: HashMap<(String, String), lot_matcher::Lots>,
+    // No inventory diagnostics for an import rejected during transformation.
+    pub(super) unmatched: Vec<(chrono::NaiveDate, String, Decimal)>,
 }
 
 /// 测试辅助入口：不加载 seed 文件，仅使用当前交易切片推导库存并补全卖出成本。
@@ -56,4 +58,5 @@ pub(crate) fn resolve_inferred_cost_postings(transactions: &mut [Transaction]) {
 }
 
 pub(crate) use lot_apply::resolve_inferred_cost_postings_with_inventory;
+#[cfg(test)]
 pub(crate) use seed::load_seed_inventory_from_files;

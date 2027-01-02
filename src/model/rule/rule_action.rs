@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// 规则命中后要执行的动作集合。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuleAction {
     /// 设置借方账户（常用于费用或资产增加）。
     pub debit_account: Option<String>,
@@ -44,6 +45,8 @@ pub struct RuleAction {
 
     /// 设置尾差账户（覆盖默认尾差账户）。
     pub rounding_account: Option<String>,
+    /// 非空时覆盖逆回购及利息归本收入账户。
+    pub repo_interest_account: Option<String>,
 
     /// 设置交易对手。
     pub payee: Option<String>,
@@ -52,21 +55,17 @@ pub struct RuleAction {
     pub narration: Option<String>,
 
     /// 要追加的标签。
-    #[serde(default)]
     pub tags: Vec<String>,
 
     /// 要追加的链接。
-    #[serde(default)]
     pub links: Vec<String>,
 
     /// 设置交易标记（例如 `*`、`!`）。
     pub flag: Option<char>,
 
     /// 要合并的元数据键值。
-    #[serde(default)]
     pub metadata: HashMap<String, String>,
 
     /// 是否忽略该交易记录。
-    #[serde(default)]
     pub ignore: bool,
 }

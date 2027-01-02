@@ -42,6 +42,8 @@ pub struct MatchResult {
     pub pnl_account: Option<String>,
     /// 尾差调整账户。
     pub rounding_account: Option<String>,
+    /// 非空时覆盖逆回购及利息归本收入账户。
+    pub repo_interest_account: Option<String>,
     /// 交易对手。
     pub payee: Option<String>,
     /// 交易摘要。
@@ -78,45 +80,33 @@ impl MatchResult {
     /// 行为与 [`apply_action`](Self::apply_action) 一致，但在写入标量字符串字段前，
     /// 会将字段值中的 `{1}` / `{2}` / ... 替换为 `captures` 中的对应元素。
     pub fn apply_action_with_captures(&mut self, action: &RuleAction, captures: &[String]) {
-        if let Some(ref account) = action.debit_account {
-            self.debit_account = Some(substitute_captures(account, captures));
+        for (dest, input) in [
+            (&mut self.debit_account, &action.debit_account),
+            (&mut self.credit_account, &action.credit_account),
+            (&mut self.fee_account, &action.fee_account),
+            (&mut self.pnl_account, &action.pnl_account),
+            (&mut self.rounding_account, &action.rounding_account),
+            (
+                &mut self.repo_interest_account,
+                &action.repo_interest_account,
+            ),
+            (&mut self.payee, &action.payee),
+            (&mut self.narration, &action.narration),
+        ] {
+            if let Some(value) = input {
+                *dest = Some(substitute_captures(value, captures));
+            }
         }
-        if let Some(ref account) = action.credit_account {
-            self.credit_account = Some(substitute_captures(account, captures));
-        }
-        if let Some(ref account) = action.fee_account {
-            self.fee_account = Some(substitute_captures(account, captures));
-        }
-        if let Some(ref account) = action.pnl_account {
-            self.pnl_account = Some(substitute_captures(account, captures));
-        }
-        if let Some(ref account) = action.rounding_account {
-            self.rounding_account = Some(substitute_captures(account, captures));
-        }
-        if let Some(ref payee) = action.payee {
-            self.payee = Some(substitute_captures(payee, captures));
-        }
-        if let Some(ref narration) = action.narration {
-            self.narration = Some(substitute_captures(narration, captures));
-        }
-        if let Some(flag) = action.flag {
-            self.flag = Some(flag);
-        }
-
-        self.tags.extend(action.tags.iter().cloned());
-        self.links.extend(action.links.iter().cloned());
+        self.flag = action.flag.or(self.flag);
+        self.tags.extend_from_slice(&action.tags);
+        self.links.extend_from_slice(&action.links);
         self.metadata.extend(action.metadata.clone());
 
-        if action.ignore {
-            self.ignore = true;
-        }
+        self.ignore |= action.ignore;
     }
 }
 
 fn substitute_captures(s: &str, captures: &[String]) -> String {
-    if captures.is_empty() {
-        return s.to_string();
-    }
     let mut result = s.to_string();
     for (i, cap) in captures.iter().enumerate() {
         result = result.replace(&format!("{{{}}}", i + 1), cap);

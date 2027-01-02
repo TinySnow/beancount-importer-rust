@@ -1,7 +1,7 @@
 //! 单行字段到 `RawRecord` 的映射。
 //!
 //! 本模块负责把字段映射配置应用到单条表格行：
-//! - 16 个标准字段按映射规则读取；
+//! - 标准字段按映射规则读取；
 //! - `extra_fields` 的兼容性映射；
 //! - 常见银行导出表头的兜底推断；
 //! - `payTime` / `type` 等扩展字段规范化。
@@ -9,7 +9,6 @@
 use super::Fields;
 use crate::{error::ImporterError, utils::decimal::parse_decimal};
 
-use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
@@ -45,10 +44,7 @@ impl TabularRecordReader {
 
         let Some(mapping) = mapping else {
             for (&key, &i) in fields.columns {
-                let Some(value) = fields.cells.get(i) else {
-                    continue;
-                };
-                if !value.is_empty() {
+                if let Some(value) = fields.cells.get(i).filter(|v| !v.is_empty()) {
                     record.extra.insert(key.to_owned(), value.clone());
                 }
             }
@@ -62,22 +58,26 @@ impl TabularRecordReader {
             record.date = Some(date);
             record.executed_at = time;
         }
-        record.amount = self.map_decimal(fields, mapping.amount.as_ref())?;
-        record.currency = self.map_text(fields, mapping.currency.as_ref())?;
-        record.payee = self.map_text(fields, mapping.payee.as_ref())?;
-        record.narration = self.map_text(fields, mapping.narration.as_ref())?;
-        record.transaction_type = self.map_text(fields, mapping.transaction_type.as_ref())?;
-        record.status = self.map_text(fields, mapping.status.as_ref())?;
-        record.reference = self.map_text(fields, mapping.reference.as_ref())?;
-        record.symbol = self.map_text(fields, mapping.symbol.as_ref())?;
-        record.security_name = self.map_text(fields, mapping.security_name.as_ref())?;
-        record.quantity = self.map_decimal(fields, mapping.quantity.as_ref())?;
-        record.unit_price = self.map_decimal(fields, mapping.unit_price.as_ref())?;
-        record.fee = self.map_decimal(fields, mapping.fee.as_ref())?;
-        record.tax = self.map_decimal(fields, mapping.tax.as_ref())?;
+        record.amount = fields.decimal(&mapping.amount)?;
+        record.currency = fields
+            .text(&mapping.currency)
+            .or_else(|| fields.first(fields.currencies));
+        record.payee = fields
+            .text(&mapping.payee)
+            .or_else(|| fields.first(fields.payees));
+        record.narration = fields.text(&mapping.narration);
+        record.transaction_type = fields.text(&mapping.transaction_type);
+        record.status = fields.text(&mapping.status);
+        record.reference = fields
+            .text(&mapping.reference)
+            .or_else(|| fields.first(fields.references));
+        record.symbol = fields.text(&mapping.symbol);
+        record.security_name = fields.text(&mapping.security_name);
+        record.quantity = fields.decimal(&mapping.quantity)?;
+        record.unit_price = fields.decimal(&mapping.unit_price)?;
+        record.fee = fields.decimal(&mapping.fee)?;
+        record.tax = fields.decimal(&mapping.tax)?;
 
-        // 然后补充扩展字段和兼容性兜底推断。
-        self.map_extra_fields(fields, mapping, &mut record);
         self.apply_common_fallbacks(fields, mapping, &mut record)?;
         if let Some(ref raw) = record.currency
             && crate::utils::currency::try_normalize(raw).is_none()
@@ -86,7 +86,7 @@ impl TabularRecordReader {
                 "unrecognized currency '{raw}', check currency mapping"
             )));
         }
-        self.normalize_pay_time_extra(&mut record);
+        self.map_statement_facts(fields, mapping, &mut record)?;
         self.fill_direction_type_extra(&mut record);
 
         Ok(record)
@@ -100,63 +100,14 @@ impl TabularRecordReader {
             return;
         }
 
-        let Some(direction) = record
-            .split_direction
-            .map(CashflowDirection::label)
-            .or_else(|| {
-                record
-                    .transaction_type
-                    .as_deref()
-                    .and_then(Self::normalize_direction_text)
-            })
-        else {
-            return;
-        };
-
-        record
-            .extra
-            .insert("type".to_string(), direction.to_string());
-    }
-
-    /// 统一方向语义文本，收敛到"收入/支出"二元值。
-    ///
-    /// 该函数同时兼容中英文关键字，避免不同上游数据源在方向字段上出现歧义。
-    fn normalize_direction_text(raw: &str) -> Option<&'static str> {
-        if raw.contains("支出") || raw.contains("转出") {
-            return Some("支出");
-        }
-        if raw.contains("收入") || raw.contains("转入") {
-            return Some("收入");
-        }
-
-        let normalized = raw.trim().to_ascii_lowercase();
-        if normalized.contains("expense") {
-            return Some("支出");
-        }
-        if normalized.contains("income") {
-            return Some("收入");
-        }
-
-        None
-    }
-
-    /// 规范化 `payTime` 元数据，统一输出 `HH:MM:SS`。
-    ///
-    /// 支持输入：
-    /// - Excel 序列时间（如 `46110.56767361111`）
-    /// - 日期时间字符串（如 `2026-03-06 14:37:15`）
-    /// - 时间字符串（如 `14:37` / `14:37:15`）
-    fn normalize_pay_time_extra(&self, record: &mut RawRecord) {
-        let Some(raw) = record.extra.get("payTime").cloned() else {
-            return;
-        };
-
-        if let Some(normalized) = normalize_time_text(&raw) {
-            if record.executed_at.is_none() {
-                record.executed_at =
-                    chrono::NaiveTime::parse_from_str(&normalized, "%H:%M:%S").ok();
-            }
-            record.extra.insert("payTime".to_string(), normalized);
+        let direction = record.split_direction.or_else(|| {
+            record
+                .transaction_type
+                .as_deref()
+                .and_then(CashflowDirection::parse)
+        });
+        if let Some(direction) = direction {
+            record.set_extra("type", direction.label());
         }
     }
 
@@ -168,30 +119,29 @@ impl TabularRecordReader {
         record: &mut RawRecord,
     ) -> ImporterResult<()> {
         if record.date.is_none() {
-            record.date = self.infer_date_from_common_columns(fields, &mapping.date_formats);
+            record.date = DATE_FALLBACK_KEYS
+                .into_iter()
+                .filter_map(|key| fields.get(key))
+                .find_map(|value| self.parse_date(value, &mapping.date_formats).map(|d| d.0));
         }
 
-        if record.payee.is_none() {
-            record.payee = self.first_non_empty_text(
-                fields,
-                &["交易对方", "对方户名", "对手户名", "payee", "counterparty"],
-            );
-        }
-
-        if record.reference.is_none() {
-            record.reference = self.first_non_empty_text(
-                fields,
-                &["交易流水号", "流水号", "reference", "orderId", "交易单号"],
-            );
-        }
-
-        if record.currency.is_none() {
-            record.currency = self.first_non_empty_text(fields, &["币种", "currency", "Currency"]);
-        }
-
-        let (amount, direction) = if mapping.income_amount.is_some() {
-            let income = self.map_decimal(fields, mapping.income_amount.as_ref())?;
-            let expense = self.map_decimal(fields, mapping.expense_amount.as_ref())?;
+        let (amount, direction) = if fields.layout == Some(super::Layout::CcbSigned) {
+            let Some(amount) = record.amount.take().filter(|v| !v.is_zero()) else {
+                return Err(ImporterError::Conversion(
+                    "missing or zero signed 交易金额".into(),
+                ));
+            };
+            if record.currency.is_none() {
+                return Err(ImporterError::Conversion("missing 币别".into()));
+            }
+            if amount.is_sign_negative() {
+                Self::split_amount(None, Some(amount))?
+            } else {
+                Self::split_amount(Some(amount), None)?
+            }
+        } else if mapping.income_amount.is_some() {
+            let income = fields.decimal(&mapping.income_amount)?;
+            let expense = fields.decimal(&mapping.expense_amount)?;
             Self::split_amount(income, expense)?
         } else if record.amount.is_none() || record.transaction_type.is_none() {
             self.infer_split_amount_and_direction(fields)?
@@ -208,24 +158,6 @@ impl TabularRecordReader {
         Ok(())
     }
 
-    /// 从常见日期列兜底提取交易日期。
-    fn infer_date_from_common_columns(
-        &self,
-        fields: &Fields<'_>,
-        formats: &[String],
-    ) -> Option<NaiveDate> {
-        for key in DATE_FALLBACK_KEYS {
-            let Some(value) = self.non_empty_value(fields.get(key).map(String::as_str)) else {
-                continue;
-            };
-            if let Some(parsed) = self.parse_date(value, formats) {
-                return Some(parsed.0);
-            }
-        }
-
-        None
-    }
-
     /// 读取"支出/收入"分列结构并推断金额与方向。
     fn infer_split_amount_and_direction(
         &self,
@@ -235,7 +167,6 @@ impl TabularRecordReader {
         let read = |key: &str| {
             fields
                 .get(key)
-                .filter(|s| !s.is_empty())
                 .map(|s| {
                     parse_decimal(s).ok_or_else(|| {
                         ImporterError::Conversion(format!("invalid decimal in column '{key}'"))
@@ -288,18 +219,96 @@ impl TabularRecordReader {
         }
     }
 
-    fn map_extra_fields(
+    // Compatibility with explicit legacy mappings stops at the input boundary.
+    // No rule metadata is available here. netPnl is never a cost.
+    fn map_statement_facts(
         &self,
         fields: &Fields<'_>,
         mapping: &FieldMapping,
-        record: &mut RawRecord,
-    ) {
-        for (left, right) in &mapping.extra_fields {
-            if let Some(value) = self.non_empty_value(fields.get(right).map(String::as_str)) {
-                record.extra.insert(left.clone(), value.to_string());
-            } else if let Some(value) = self.non_empty_value(fields.get(left).map(String::as_str)) {
-                record.extra.insert(right.clone(), value.to_string());
+        row: &mut RawRecord,
+    ) -> ImporterResult<()> {
+        use crate::model::transaction::SplitTerms;
+
+        if let Some(spec) = &mapping.commission_date
+            && let Some(raw) = fields.resolve(spec)
+        {
+            row.commission_date = Some(
+                self.parse_date(raw, &mapping.date_formats)
+                    .ok_or_else(|| ImporterError::Conversion("invalid commission_date".into()))?
+                    .0,
+            );
+        }
+        let split = mapping.symbol.is_some() && row.is_split();
+        let mut legacy = None;
+        for (key, index, canonical) in fields.extra {
+            let Some(raw) = fields.cell(*index) else {
+                continue;
+            };
+            let mut value = None;
+            match canonical.as_str() {
+                "commissionDate" | "entrustDate" => {
+                    let date = self.parse_date(raw, &mapping.date_formats).map(|v| v.0);
+                    if date.is_none() && row.symbol.is_some() {
+                        return Err(ImporterError::Conversion("invalid commission_date".into()));
+                    }
+                    if row.commission_date.is_some() && row.commission_date != date {
+                        return Err(ImporterError::Conversion(
+                            "conflicting commission_date aliases".into(),
+                        ));
+                    }
+                    row.commission_date = date;
+                }
+                "payTime" => {
+                    if let Some(normalized) = normalize_time_text(raw) {
+                        let time = chrono::NaiveTime::parse_from_str(&normalized, "%H:%M:%S").ok();
+                        if row.symbol.is_some()
+                            && row.executed_at.is_some()
+                            && row.executed_at != time
+                        {
+                            return Err(ImporterError::Conversion(
+                                "conflicting execution times".into(),
+                            ));
+                        }
+                        row.executed_at = row.executed_at.or(time);
+                        value = Some(normalized);
+                    }
+                }
+                "position" if split => {
+                    legacy = Some(parse_decimal(raw).ok_or_else(|| {
+                        ImporterError::Conversion("invalid split position".into())
+                    })?);
+                }
+                "orderId" if row.reference.is_none() => row.reference = Some(raw.to_owned()),
+                "type" if row.transaction_type.is_none() && row.split_direction.is_none() => {
+                    row.split_direction = CashflowDirection::parse(raw);
+                }
+                _ => {}
+            }
+            let value = value.unwrap_or_else(|| raw.to_owned());
+            if let Some(old) = row.extra.get(*key) {
+                if old != &value {
+                    return Err(ImporterError::Conversion(format!(
+                        "conflicting values for {key}"
+                    )));
+                }
+            } else {
+                row.extra.insert((*key).to_owned(), value);
             }
         }
+        if split {
+            let explicit = fields.decimal(&mapping.split_new_quantity)?;
+            if matches!((explicit, legacy), (Some(a), Some(b)) if a != b) {
+                return Err(ImporterError::Conversion(
+                    "conflicting split_new_quantity and position".into(),
+                ));
+            }
+            row.split = Some(Box::new(SplitTerms {
+                new_quantity: explicit.or(legacy).ok_or_else(|| {
+                    ImporterError::Conversion("missing split_new_quantity".into())
+                })?,
+                total_cost: fields.decimal(&mapping.split_total_cost)?,
+            }));
+        }
+        Ok(())
     }
 }

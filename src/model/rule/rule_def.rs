@@ -49,6 +49,7 @@ use crate::model::rule::{condition::Condition, match_mode::MatchMode, rule_actio
 
 /// 一条可执行匹配规则。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     /// 规则名称（用于调试、日志和追踪）。
     pub name: Option<String>,

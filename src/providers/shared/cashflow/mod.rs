@@ -8,16 +8,6 @@
 //! - 规则输出与扩展元数据附加。
 
 mod classify;
-mod posting;
 mod transform;
 
 pub(crate) use transform::transform_cashflow_record;
-
-/// 现金流转换共享参数。
-///
-/// 由各 Provider 在调用共享转换入口时传入，用于绑定 Provider 语义。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CashflowTransformOptions {
-    /// 当未在规则或配置中指定资产账户时的兜底账户。
-    pub(crate) default_asset_fallback: &'static str,
-}

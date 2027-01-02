@@ -94,23 +94,21 @@ pub fn normalize_time_text(raw: &str) -> Option<String> {
 /// ```
 pub fn parse_excel_serial_time(value: &str) -> Option<NaiveTime> {
     let serial: f64 = value.parse().ok()?;
-    if !serial.is_finite() || serial <= 0.0 {
+    if serial.fract() == 0.0 {
         return None;
     }
+    excel_datetime(serial).map(|dt| dt.time())
+}
 
-    let fraction = serial.fract().abs();
-    if fraction == 0.0 {
+// Round the entire timestamp once, including any carry into the next date.
+// Bound the input before converting to an integer duration.
+fn excel_datetime(serial: f64) -> Option<NaiveDateTime> {
+    if !(0.0..2_958_466.0).contains(&serial) {
         return None;
     }
-
-    // 四舍五入到秒，避免浮点表示误差造成 `xx:xx:59.999...` 偏移。
-    let mut seconds = (fraction * 86_400.0).round() as u32;
-    // 极端情况下会被舍入到 86400 秒（次日 00:00:00），此处回绕到当天起点。
-    if seconds >= 86_400 {
-        seconds = 0;
-    }
-
-    NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0)
+    NaiveDate::from_ymd_opt(1899, 12, 30)?
+        .and_hms_opt(0, 0, 0)?
+        .checked_add_signed(Duration::try_seconds((serial * 86_400.0).round() as i64)?)
 }
 
 /// 解析 Excel 数值序列日期（1900 日期系统）。
@@ -128,24 +126,8 @@ pub fn parse_excel_serial_time(value: &str) -> Option<NaiveTime> {
 /// assert_eq!(parse_excel_serial_date("100"), None);
 /// ```
 pub fn parse_excel_serial_date(value: &str) -> Option<NaiveDate> {
-    if value.trim().is_empty() {
-        return None;
-    }
-
-    let serial: f64 = value.parse().ok()?;
-    if !serial.is_finite() || serial < 1.0 {
-        return None;
-    }
-
-    let excel_epoch = NaiveDate::from_ymd_opt(1899, 12, 30)?;
-    let day_count = serial.trunc() as i64;
-    let date = excel_epoch.checked_add_signed(Duration::days(day_count))?;
-
-    if !(1970..=2200).contains(&date.year()) {
-        return None;
-    }
-
-    Some(date)
+    let date = excel_datetime(value.parse().ok()?)?.date();
+    (1970..=2200).contains(&date.year()).then_some(date)
 }
 
 /// 将 Excel 日期时间序列值格式化为稳定文本。
@@ -164,41 +146,16 @@ pub fn parse_excel_serial_date(value: &str) -> Option<NaiveDate> {
 /// assert_eq!(format_excel_datetime_serial(46087.60920138889), "2026-03-06 14:37:15");
 /// ```
 pub fn format_excel_datetime_serial(serial: f64) -> String {
-    if !serial.is_finite() {
-        return serial.to_string();
-    }
-
-    let epoch = match NaiveDate::from_ymd_opt(1899, 12, 30) {
-        Some(date) => date,
-        None => return serial.to_string(),
-    };
-
-    let days = serial.trunc() as i64;
-    let fraction = serial.fract().abs();
-    // 与 `parse_excel_serial_time` 保持一致，按秒级稳定化浮点小数部分。
-    let mut seconds = (fraction * 86_400.0).round() as i64;
-    if seconds >= 86_400 {
-        seconds = 0;
-    }
-
-    let Some(date) = epoch.checked_add_signed(Duration::days(days)) else {
+    let Some(dt) = excel_datetime(serial) else {
         return serial.to_string();
     };
-    let Some(date_time) = date
-        .and_hms_opt(0, 0, 0)
-        .and_then(|base| base.checked_add_signed(Duration::seconds(seconds)))
-    else {
-        return serial.to_string();
-    };
-
-    if days == 0 && seconds > 0 {
-        return date_time.time().format("%H:%M:%S").to_string();
+    if serial > 0.0 && serial < 1.0 {
+        dt.time().to_string()
+    } else if serial.fract() == 0.0 {
+        dt.date().to_string()
+    } else {
+        dt.to_string()
     }
-    if seconds > 0 {
-        return date_time.format("%Y-%m-%d %H:%M:%S").to_string();
-    }
-
-    date.format("%Y-%m-%d").to_string()
 }
 
 #[cfg(test)]

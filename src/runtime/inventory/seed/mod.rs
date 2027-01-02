@@ -9,4 +9,5 @@
 pub(crate) mod loader;
 pub(crate) mod parser;
 
+#[cfg(test)]
 pub(crate) use loader::load_seed_inventory_from_files;

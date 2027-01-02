@@ -4,7 +4,7 @@
 //! 对外提供统一的文件读取接口。
 //!
 //! 读取流程分为两步：
-//! 1. 根据扩展名选择 CSV 或电子表格读取实现，得到中间表格结构。
+//! 1. 识别表头，再从 CSV 或首张工作表逐行读取。
 //! 2. 根据可选 [`FieldMapping`](crate::model::mapping::field_mapping::FieldMapping)
 //!    将行数据映射为 [`RawRecord`](crate::model::data::raw_record::RawRecord)。
 //!
@@ -33,19 +33,25 @@ use std::path::Path;
 use crate::{
     error::ImporterResult,
     model::{
-        config::tabular_options::TabularOptions,
-        data::raw_record::RawRecord,
-        mapping::{field_mapping::FieldMapping, field_spec::FieldSpec},
+        config::tabular_options::TabularOptions, data::raw_record::RawRecord,
+        mapping::field_mapping::FieldMapping,
     },
 };
 
 mod formats;
+mod legacy;
 mod mapping;
-mod table;
 
-use table::build_positional_headers;
+#[derive(Default)]
+struct RowData {
+    line_no: usize,
+    cells: Vec<String>,
+}
+
+type Emit<'a> = dyn FnMut(RawRecord) -> ImporterResult<()> + 'a;
 
 /// 读取 CSV/电子表格并映射为 `RawRecord` 的统一读取器。
+#[derive(Clone)]
 pub struct TabularRecordReader {
     /// CSV/XLS(X) 通用解析配置（分隔符、编码、注释符等）。
     tabular_options: TabularOptions,
@@ -54,7 +60,9 @@ pub struct TabularRecordReader {
     /// 输入数据是否包含表头行。
     has_header: bool,
     /// 严格模式：遇到字段数量或映射错误时立即返回错误。
-    strict_mode: bool,
+    pub(in crate::runtime) strict_mode: bool,
+    preset: Option<String>,
+    patterns: Option<std::collections::HashMap<String, regex::Regex>>,
 }
 
 impl TabularRecordReader {
@@ -90,7 +98,27 @@ impl TabularRecordReader {
             skip_lines,
             has_header,
             strict_mode,
+            preset: None,
+            patterns: None,
         }
+    }
+
+    pub(crate) fn prepare(
+        config: &crate::model::config::provider::ProviderConfig,
+        strict: bool,
+        mapping: &FieldMapping,
+        preset: Option<String>,
+    ) -> ImporterResult<Self> {
+        let mut reader = Self::new(
+            config.tabular_options.clone(),
+            config.skip_header_lines,
+            config.has_header_row,
+            strict,
+        );
+        reader.tabular_options.validate()?;
+        reader.preset = preset;
+        reader.patterns = Some(Self::mapping_patterns(mapping)?);
+        Ok(reader)
     }
 
     /// 读取输入文件并映射为 [`RawRecord`](crate::model::data::raw_record::RawRecord) 列表。
@@ -119,7 +147,7 @@ impl TabularRecordReader {
     ///
     /// let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, true);
     /// let records = reader.read_file(Path::new("statement.csv"), None)?;
-    /// assert!(records.is_empty() || !records.is_empty());
+    /// assert!(!records.is_empty());
     /// # Ok::<(), beancount_importer_rust::error::ImporterError>(())
     /// ```
     pub fn read_file(
@@ -127,80 +155,91 @@ impl TabularRecordReader {
         path: &Path,
         mapping: Option<&FieldMapping>,
     ) -> ImporterResult<Vec<RawRecord>> {
-        // 统一入口先做“格式路由”，后续都走同一套映射逻辑。
-        let table = if Self::is_spreadsheet_path(path) {
-            self.read_spreadsheet_table(path, mapping)?
-        } else {
-            self.read_csv_table(path, mapping)?
-        };
+        let mut records = Vec::new();
+        self.visit(path, mapping, &mut |record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(records)
+    }
 
-        self.map_table_to_records(table, mapping)
+    /// 逐行映射。回调失败时停止读取，不再传递后续记录。
+    ///
+    /// CSV 编码为自动检测时会先验证整份输入。XLSX/XLSM/XLSB 按单元格读取，XLS 仍由 calamine 加载。
+    /// 后续行仍可能出错，调用方应在本方法成功返回后再提交外部写入。
+    pub fn visit(
+        &self,
+        path: &Path,
+        mapping: Option<&FieldMapping>,
+        emit: &mut Emit<'_>,
+    ) -> ImporterResult<()> {
+        // Internal plans already compiled their mapping. Library callers may
+        // reuse one reader with different mappings, so validate per visit.
+        let prepared;
+        let reader = if self.patterns.is_some() {
+            self
+        } else {
+            self.tabular_options.validate()?;
+            prepared = Self {
+                patterns: mapping.map(Self::mapping_patterns).transpose()?,
+                ..self.clone()
+            };
+            &prepared
+        };
+        if Self::is_spreadsheet_path(path) {
+            reader.read_spreadsheet(path, mapping, emit)
+        } else {
+            reader.read_csv(path, mapping, emit)
+        }
     }
 
     /// 判断路径是否为电子表格扩展名。
     ///
     /// 当前支持：`xls`、`xlsx`、`xlsm`、`xlsb`。
     fn is_spreadsheet_path(path: &Path) -> bool {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| {
-                ext.eq_ignore_ascii_case("xlsx")
-                    || ext.eq_ignore_ascii_case("xls")
-                    || ext.eq_ignore_ascii_case("xlsm")
-                    || ext.eq_ignore_ascii_case("xlsb")
-            })
-            .unwrap_or(false)
+        path.extension().is_some_and(|ext| {
+            ["xls", "xlsx", "xlsm", "xlsb"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
     }
 
     /// 在“无表头模式”下构建位置列名（`col_0`、`col_1` ...）。
     fn build_positional_headers() -> Vec<String> {
-        build_positional_headers()
-    }
-
-    /// 返回用于映射校验与表头打分的标准字段集合。
-    ///
-    /// 该函数返回固定顺序数组，避免迭代 `HashMap` 带来的顺序不确定性。
-    fn mapped_specs(mapping: &FieldMapping) -> [(&'static str, Option<&FieldSpec>); 16] {
-        [
-            ("date", mapping.date.as_ref()),
-            ("amount", mapping.amount.as_ref()),
-            ("income_amount", mapping.income_amount.as_ref()),
-            ("expense_amount", mapping.expense_amount.as_ref()),
-            ("currency", mapping.currency.as_ref()),
-            ("payee", mapping.payee.as_ref()),
-            ("narration", mapping.narration.as_ref()),
-            ("transaction_type", mapping.transaction_type.as_ref()),
-            ("status", mapping.status.as_ref()),
-            ("reference", mapping.reference.as_ref()),
-            ("symbol", mapping.symbol.as_ref()),
-            ("security_name", mapping.security_name.as_ref()),
-            ("quantity", mapping.quantity.as_ref()),
-            ("unit_price", mapping.unit_price.as_ref()),
-            ("fee", mapping.fee.as_ref()),
-            ("tax", mapping.tax.as_ref()),
-        ]
+        (0..256).map(|i| format!("col_{i}")).collect()
     }
 
     /// Whether the mapping contains source column names that can identify a
     /// header row during format-level recovery.
-    fn has_header_mapping_columns(mapping: &FieldMapping) -> bool {
+    fn header_columns(mapping: &FieldMapping) -> impl Iterator<Item = &str> {
         mapping
-            .extra_fields
-            .values()
-            .any(|value| !value.trim().is_empty())
-            || Self::mapped_specs(mapping)
-                .into_iter()
-                .any(|(_, spec)| spec.is_some_and(|field| !field.column_name().trim().is_empty()))
+            .specs()
+            .map(|(_, spec)| spec.column_name())
+            .chain(mapping.extra_fields.values().map(String::as_str))
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    fn has_header_mapping_columns(mapping: &FieldMapping) -> bool {
+        Self::header_columns(mapping).next().is_some()
+    }
+
+    fn header_score(&self, mapping: &FieldMapping, row: &[String]) -> usize {
+        if legacy::Layout::detect(self.preset.as_deref(), row).is_some() {
+            return usize::MAX;
+        }
+        Self::header_columns(mapping)
+            .filter(|name| row.iter().any(|cell| cell == name))
+            .count()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::model::mapping::field_spec::FieldSpec;
     use std::path::Path;
 
     use crate::model::{
-        config::tabular_options::TabularOptions,
-        mapping::{field_mapping::FieldMapping, field_spec::FieldSpec},
+        config::tabular_options::TabularOptions, mapping::field_mapping::FieldMapping,
     };
 
     use super::TabularRecordReader;
@@ -223,8 +262,8 @@ mod tests {
             "amount".to_string(),
         ];
 
-        let meta_score = reader.xlsx_header_match_score(&mapping, &meta_row);
-        let header_score = reader.xlsx_header_match_score(&mapping, &header_row);
+        let meta_score = reader.header_score(&mapping, &meta_row);
+        let header_score = reader.header_score(&mapping, &header_row);
 
         assert!(header_score > meta_score);
     }

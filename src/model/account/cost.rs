@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
  * assert_eq!(cost.label, Some("batch-001".to_string()));
  * ```
  */
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Cost {
     /// 单位成本的数值
     pub number: Decimal,
@@ -204,7 +204,7 @@ impl fmt::Display for Cost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.number, self.currency)?;
         if let Some(ref date) = self.date {
-            write!(f, ", {}", date.format("%Y-%m-%d"))?;
+            write!(f, ", {date}")?;
         }
         if let Some(ref label) = self.label {
             write!(f, ", \"{}\"", label)?;

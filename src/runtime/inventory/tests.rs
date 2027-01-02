@@ -333,7 +333,7 @@ fn skips_seed_transactions_at_or_after_cutoff() {
         "Assets:Invest:Broker:Securities".to_string(),
         "SEC_161226".to_string(),
     );
-    let lots = &inventory.lots[&key];
+    let lots = &inventory.lots[&key].fifo;
     assert_eq!(lots.len(), 1);
     assert_eq!(lots[0].remaining, dec!(100));
     assert_eq!(lots[0].cost.number, dec!(1.5));
@@ -353,7 +353,7 @@ fn assigns_split_new_share_cost_from_removed_lots() {
             .with_cost(Cost::new(dec!(1.771), "CNY")),
     );
 
-    let split = Transaction::new(
+    let mut split = Transaction::new(
         NaiveDate::from_ymd_opt(2026, 1, 15).expect("valid date"),
         "ETF share split",
     )
@@ -367,6 +367,15 @@ fn assigns_split_new_share_cost_from_removed_lots() {
             .with_amount(Amount::new(dec!(400), "SEC_159516")),
     );
 
+    use crate::model::transaction::{FinancialEvent, SplitTerms};
+    split.event = Some(FinancialEvent::Split {
+        old_units: dec!(200),
+        terms: SplitTerms {
+            new_quantity: dec!(400),
+            total_cost: None,
+        },
+        currency: "CNY".into(),
+    });
     let mut transactions = vec![buy, split];
     resolve_inferred_cost_postings(&mut transactions);
 
@@ -436,7 +445,7 @@ fn skips_tmp_staging_dir_in_seed_scan() {
         "Assets:Invest:Broker:Securities".to_string(),
         "SEC_204001".to_string(),
     );
-    let lots = &inventory.lots[&key];
+    let lots = &inventory.lots[&key].fifo;
     // tmp 目录被跳过，只有 month 目录的一份 lot，避免重复注册。
     assert_eq!(lots.len(), 1);
     assert_eq!(lots[0].remaining, dec!(910));

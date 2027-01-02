@@ -11,12 +11,14 @@ parser.add_argument("old", type=Path)
 parser.add_argument("new", type=Path)
 parser.add_argument("--runs", type=int, default=3)
 parser.add_argument("--lots", type=int, default=30000)
+parser.add_argument("--target-lots", type=int, default=60000,
+                    help="lots per cost for targeted seed replay (0 disables)")
 args = parser.parse_args()
-if min(args.runs, args.lots) < 1:
-    parser.error("--runs and --lots must be positive")
+if min(args.runs, args.lots) < 1 or args.target_lots < 0:
+    parser.error("--runs and --lots must be positive, --target-lots must be nonnegative")
 
 
-def measure(work, name, provider, csv, mapping, config=""):
+def measure(work, name, provider, csv, mapping, config="", required=b""):
     (work / "input.csv").write_text(csv)
     (work / "fields.yml").write_text(mapping)
     (work / "provider.yml").write_text(config or "{}")
@@ -33,7 +35,7 @@ def measure(work, name, provider, csv, mapping, config=""):
                 cwd=work, check=True)
             times[i].append(perf_counter() - start)
             result = (work / "result.bean").read_bytes()
-            if not result or expected is not None and result != expected:
+            if not result or required not in result or (expected is not None and result != expected):
                 raise ValueError(f"{name} output mismatch")
             expected = result
     old, new = map(median, times)
@@ -62,3 +64,16 @@ with TemporaryDirectory() as folder:
     measure(work, "FIFO", "futu", trades,
             "date: day\ntransaction_type: side\nsymbol: symbol\nquantity: units\nunit_price: price\n",
             "inventory_seed_files: [seed.bean]\n")
+
+    if args.target_lots:
+        n = args.target_lots
+        # Earlier cheap lots must survive every explicitly priced reduction.
+        with (work / "seed.bean").open("w") as seed:
+            for day, units, cost in [(1, 1, 10), (2, 1, 12), (3, -1, 12)]:
+                seed.write(f'2026-01-{day:02} * "positions"\n')
+                seed.write(f"  Assets:Investments  {units} XYZ {{{cost} CNY}}\n" * n)
+                seed.write(f"  Assets:Cash  {-units * n * cost} CNY\n")
+        measure(work, f"targeted FIFO seed_postings={3*n}", "futu",
+                "day,side,symbol,units,price\n2026-02-02,sell,XYZ,1,15\n",
+                "date: day\ntransaction_type: side\nsymbol: symbol\nquantity: units\nunit_price: price\n",
+                "inventory_seed_files: [seed.bean]\n", required=b"grossPnl: 5")

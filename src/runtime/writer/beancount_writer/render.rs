@@ -37,14 +37,14 @@
 //! assert!(rendered.contains("Expenses:Food  10.00 CNY"));
 //! ```
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Write};
 
 use log::trace;
 
 use crate::{
     model::{
         account::posting::Posting,
-        config::meta_value::{MetaValue, escape_string},
+        config::meta_value::{Escaped, MetaValue},
         transaction::Transaction,
     },
     utils::metadata::ensure_beancount_metadata_key,
@@ -65,7 +65,7 @@ impl BeancountWriter {
     pub(super) fn write_transaction(
         &self,
         tx: &Transaction,
-        writer: &mut dyn std::io::Write,
+        writer: &mut Vec<u8>,
     ) -> std::io::Result<()> {
         trace!(
             "stage=render date={} postings={}",
@@ -74,25 +74,23 @@ impl BeancountWriter {
         );
 
         let date_format = Self::sanitize_date_format(&self.config.date_format);
-        write!(writer, "{} {}", tx.date.format(date_format), tx.flag)?;
-        let tags_links = Self::render_tags_links(tx);
-
-        match (&tx.payee, &tx.narration) {
-            (Some(payee), narration) => {
-                writeln!(
-                    writer,
-                    " \"{}\" \"{}\"{}",
-                    escape_string(payee),
-                    escape_string(narration),
-                    tags_links
-                )?;
-            }
-            (None, narration) => {
-                writeln!(writer, " \"{}\"{}", escape_string(narration), tags_links)?;
-            }
+        if date_format == "%Y-%m-%d" {
+            write!(writer, "{} {}", tx.date, tx.flag)?;
+        } else {
+            write!(writer, "{} {}", tx.date.format(date_format), tx.flag)?;
         }
 
-        self.write_sorted_metadata(&tx.metadata, "  ", writer)?;
+        if let Some(payee) = &tx.payee {
+            write!(writer, " \"{}\"", Escaped(payee))?;
+        }
+        write!(writer, " \"{}\"", Escaped(&tx.narration))?;
+        for (prefix, items) in [('#', &tx.tags), ('^', &tx.links)] {
+            for item in items.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                write!(writer, " {prefix}{item}")?;
+            }
+        }
+        writer.push(b'\n');
+        Self::write_sorted_metadata(&tx.metadata, "  ", writer)?;
 
         for posting in &tx.postings {
             self.write_posting(posting, writer)?;
@@ -105,24 +103,24 @@ impl BeancountWriter {
     ///
     /// 该函数会依次写出：账户、金额、成本（含推断成本）与价格，
     /// 然后输出该过账关联的 metadata。
-    fn write_posting(
-        &self,
-        posting: &Posting,
-        writer: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        let account = self.render_account(&posting.account);
+    fn write_posting(&self, posting: &Posting, writer: &mut Vec<u8>) -> std::io::Result<()> {
+        let account = self.config.render_account(&posting.account);
 
-        write!(writer, "  ")?;
-
+        writer.extend_from_slice(b"  ");
         if let Some(flag) = posting.flag {
-            write!(writer, "{} ", flag)?;
+            write!(writer, "{flag} ")?;
         }
-
-        write!(writer, "{}", account)?;
+        writer.extend_from_slice(account.as_bytes());
 
         if let Some(amount) = &posting.amount {
-            let formatted_number = self.format_decimal(amount.number);
-            write!(writer, "  {} {}", formatted_number, amount.currency)?;
+            let value = amount.number;
+            // decimal_places is a minimum. Never discard a fractional share or fee.
+            let prec = if value.scale() <= self.config.decimal_places {
+                self.config.decimal_places
+            } else {
+                self.config.decimal_places.max(value.normalize().scale())
+            } as usize;
+            write!(writer, "  {value:.prec$} {}", amount.currency)?;
         }
 
         // `{}` 与 `{<cost>}` 互斥：推断成本优先于显式成本。
@@ -136,103 +134,44 @@ impl BeancountWriter {
             write!(writer, " @ {}", price)?;
         }
 
-        writeln!(writer)?;
-
-        self.write_sorted_metadata(&posting.metadata, "    ", writer)?;
-
-        Ok(())
-    }
-
-    /// 根据输出配置渲染账户名（支持前缀补全）。
-    ///
-    /// 若配置了 `account_prefix` 且账户不以该前缀开头，
-    /// 则输出 `<prefix>:<account>`。
-    pub(super) fn render_account(&self, account: &str) -> String {
-        if let Some(prefix) = &self.config.account_prefix {
-            if account.starts_with(prefix) {
-                account.to_string()
-            } else {
-                format!("{}:{}", prefix, account)
-            }
-        } else {
-            account.to_string()
-        }
+        writer.push(b'\n');
+        Self::write_sorted_metadata(&posting.metadata, "    ", writer)
     }
 
     /// 按键名排序写出 metadata，保证输出稳定。
-    ///
-    /// # 参数
-    /// - `metadata`：待写出的键值对；
-    /// - `indent`：每行前缀缩进；
-    /// - `writer`：目标写出流。
     fn write_sorted_metadata(
-        &self,
         metadata: &HashMap<String, MetaValue>,
         indent: &str,
-        writer: &mut dyn std::io::Write,
+        writer: &mut Vec<u8>,
     ) -> std::io::Result<()> {
+        if metadata.is_empty() {
+            return Ok(());
+        }
         let mut entries: Vec<_> = metadata.iter().collect();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
+        entries.sort_unstable_by_key(|(key, _)| *key);
 
         for (key, value) in entries {
             // Beancount metadata key 必须满足标识符规则。
-            let normalized_key = ensure_beancount_metadata_key(key);
-            writeln!(writer, "{}{}: {}", indent, normalized_key, value)?;
+            let normalized;
+            let key = if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && key.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                key
+            } else {
+                normalized = ensure_beancount_metadata_key(key);
+                &normalized
+            };
+            writeln!(writer, "{indent}{key}: {value}")?;
         }
 
         Ok(())
     }
 
-    /// 按配置精度格式化十进制金额。
-    fn format_decimal(&self, value: rust_decimal::Decimal) -> String {
-        format!(
-            "{:.prec$}",
-            value,
-            prec = self.config.decimal_places as usize
-        )
-    }
-
-    /// 规范化日期格式字符串，去除外层引号。
-    ///
-    /// 例如：`"%Y-%m-%d"` 会转换为 `%Y-%m-%d`，
-    /// 以兼容用户在 YAML 中误加引号的配置值。
     fn sanitize_date_format(raw: &str) -> &str {
         let trimmed = raw.trim();
-        if trimmed.len() >= 2 {
-            let first = trimmed.as_bytes()[0] as char;
-            let last = trimmed.as_bytes()[trimmed.len() - 1] as char;
-            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-                return &trimmed[1..trimmed.len() - 1];
-            }
-        }
-        trimmed
-    }
-
-    /// 渲染交易头部后缀的 tags 与 links。
-    ///
-    /// 输出格式：` #tag1 #tag2 ^link1 ^link2`。
-    /// 空白或空字符串条目会被忽略。
-    fn render_tags_links(tx: &Transaction) -> String {
-        let mut parts = Vec::new();
-
-        for tag in &tx.tags {
-            let normalized = tag.trim();
-            if !normalized.is_empty() {
-                parts.push(format!("#{}", normalized));
-            }
-        }
-
-        for link in &tx.links {
-            let normalized = link.trim();
-            if !normalized.is_empty() {
-                parts.push(format!("^{}", normalized));
-            }
-        }
-
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", parts.join(" "))
+        match trimmed.as_bytes() {
+            [b'"', .., b'"'] | [b'\'', .., b'\''] => &trimmed[1..trimmed.len() - 1],
+            _ => trimmed,
         }
     }
 }

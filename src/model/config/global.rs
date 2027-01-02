@@ -31,12 +31,12 @@ use crate::model::{
 ///
 /// 通常对应主配置文件中的顶层字段，作为导入流程的默认行为定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct GlobalConfig {
     /// 默认币种（当供应商记录未提供币种时使用）。
     ///
     /// 该字段为运行时缓存字段，由 `default.currency` 归一化填充。
-    #[serde(skip, default = "default_currency")]
+    #[serde(skip)]
     pub default_currency: String,
 
     /// 默认支出借方账户。
@@ -67,21 +67,18 @@ pub struct GlobalConfig {
     ///   currency: "CNY"
     /// ```
     ///
-    #[serde(default, rename = "default")]
+    #[serde(rename = "default")]
     pub defaults: CommonDefaultsConfig,
 
     /// 全局规则（优先级低于供应商规则）。
-    #[serde(default)]
     pub global_rules: Vec<Rule>,
 
     /// 汇总在同一全局文件中的供应商配置。
     ///
     /// 键通常是供应商标识（如 `cmb`、`icbc`）。
-    #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
 
     /// 输出格式默认配置。
-    #[serde(default)]
     pub output: OutputConfig,
 }
 
@@ -116,14 +113,7 @@ impl GlobalConfig {
         self.default_asset_account = self.defaults.asset_account.clone();
         self.default_expense_account = self.defaults.expense_account.clone();
         self.default_income_account = self.defaults.income_account.clone();
-        self.default_currency = self
-            .defaults
-            .currency
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(default_currency);
+        self.default_currency = self.defaults.currency().unwrap_or_else(default_currency);
 
         for provider in self.providers.values_mut() {
             provider.normalize_default_group();

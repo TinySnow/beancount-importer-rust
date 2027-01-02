@@ -15,7 +15,7 @@ use crate::{
     model::config::{
         defaults::CommonDefaultsConfig, global::GlobalConfig, provider::ProviderConfig,
     },
-    runtime::cli::{Cli, log_level::LogLevel},
+    runtime::cli::Cli,
 };
 
 use super::{
@@ -53,19 +53,16 @@ fn load_provider_config_matches_global_key_case_insensitively() {
 #[test]
 fn load_normalizes_provider_name_before_resolving_paths() {
     // 验证入口 `load` 会先把 provider 名标准化为小写，再参与路径查找。
-    let cli = Cli {
-        provider: Some("WECHAT".to_string()),
-        source: Some(PathBuf::from("dummy.csv")),
-        config: PathBuf::from("__missing__.yml"),
-        global_config: None,
-        mapping: None,
-        output: None,
-        log_level: LogLevel::Warn,
-        quiet: false,
-        verbose: false,
-        strict: false,
-        batch: None,
-    };
+    use clap::Parser;
+    let cli = Cli::parse_from([
+        "test",
+        "-p",
+        "WECHAT",
+        "-s",
+        "dummy.csv",
+        "-c",
+        "__missing__.yml",
+    ]);
 
     let loaded =
         load(&cli).expect("uppercase provider name should still resolve config and mapping");
@@ -95,7 +92,7 @@ fn load_field_mapping_falls_back_to_categorized_layout() {
     // 验证 mapping 文件缺省时会命中新分层目录。
     let provider = ProviderConfig::default();
 
-    let mapping = load_field_mapping(
+    let (mapping, _, _) = load_field_mapping(
         None,
         &provider,
         "wechat",
@@ -259,34 +256,40 @@ fn collect_provider_names(dir: &Path, providers: &mut BTreeSet<String>) {
     }
 }
 
-#[test]
-fn load_provider_config_normalizes_default_group_fields() {
-    let mut temp_root = std::env::temp_dir();
+fn defaults_fixture(kind: &str, account: &str) -> PathBuf {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock should be monotonic")
+        .unwrap()
         .as_nanos();
-    temp_root.push(format!(
-        "beancount-provider-default-group-{}-{}",
-        std::process::id(),
-        unique
+    let root = std::env::temp_dir().join(format!(
+        "beancount-{kind}-default-group-{}-{unique}",
+        std::process::id()
     ));
-
-    fs::create_dir_all(&temp_root).expect("provider test directory should be created");
-    let provider_path = temp_root.join("provider.yml");
+    fs::create_dir(&root).unwrap();
+    let path = root.join(format!("{kind}.yml"));
+    let name = if kind == "provider" {
+        "name: test\n"
+    } else {
+        ""
+    };
     fs::write(
-        &provider_path,
-        r#"
-name: "test"
-default:
-  asset_account: "Assets:Test:Cash"
-  expense_account: "Expenses:Test"
-  income_account: "Income:Test"
+        &path,
+        format!(
+            r#"{name}default:
+  asset_account: "Assets:{account}:Cash"
+  expense_account: "Expenses:{account}"
+  income_account: "Income:{account}"
   currency: "USD"
-"#,
+"#
+        ),
     )
-    .expect("provider test file should be writable");
+    .unwrap();
+    path
+}
 
+#[test]
+fn load_provider_config_normalizes_default_group_fields() {
+    let provider_path = defaults_fixture("provider", "Test");
     let global = GlobalConfig::default();
     let (provider, source_path) =
         load_provider_config(&provider_path, "test", &global).expect("provider config should load");
@@ -309,36 +312,12 @@ default:
     );
     assert_eq!(provider.default_currency.as_deref(), Some("USD"));
 
-    let _ = fs::remove_dir_all(temp_root);
+    fs::remove_dir_all(provider_path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn load_global_config_normalizes_default_group_fields() {
-    let mut temp_root = std::env::temp_dir();
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock should be monotonic")
-        .as_nanos();
-    temp_root.push(format!(
-        "beancount-global-default-group-{}-{}",
-        std::process::id(),
-        unique
-    ));
-
-    fs::create_dir_all(&temp_root).expect("global test directory should be created");
-    let global_path = temp_root.join("global.yml");
-    fs::write(
-        &global_path,
-        r#"
-default:
-  asset_account: "Assets:Global:Cash"
-  expense_account: "Expenses:Global"
-  income_account: "Income:Global"
-  currency: "USD"
-"#,
-    )
-    .expect("global test file should be writable");
-
+    let global_path = defaults_fixture("global", "Global");
     let (global, source_path) =
         load_global_config(Some(global_path.as_path())).expect("global config should load");
 
@@ -360,5 +339,5 @@ default:
     );
     assert_eq!(global.default_currency, "USD");
 
-    let _ = fs::remove_dir_all(temp_root);
+    fs::remove_dir_all(global_path.parent().unwrap()).unwrap();
 }

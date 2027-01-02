@@ -1,7 +1,10 @@
 //! Profit is only defined for fully resolved sales in one quote currency.
 use crate::{
     error::{ImporterError, ImporterResult},
-    model::{config::meta_value::MetaValue, transaction::Transaction},
+    model::{
+        config::meta_value::MetaValue,
+        transaction::{FinancialEvent, Transaction},
+    },
 };
 use rust_decimal::Decimal;
 
@@ -9,7 +12,7 @@ pub(crate) fn annotate_trade_profit_metadata(
     transactions: &mut [Transaction],
 ) -> ImporterResult<()> {
     for tx in transactions {
-        let mut gross = Decimal::ZERO;
+        let (mut proceeds, mut basis) = (Decimal::ZERO, Decimal::ZERO);
         let mut quote = None;
         let mut sold = false;
         let mut unresolved = false;
@@ -39,33 +42,28 @@ pub(crate) fn annotate_trade_profit_metadata(
                     break;
                 };
                 sold = true;
-                gross = price
-                    .number
-                    .checked_sub(cost.number)
-                    .and_then(|delta| delta.checked_mul(amount.number.abs()))
-                    .and_then(|pnl| gross.checked_add(pnl))
-                    .ok_or_else(overflow)?;
+                // Sum the two legs independently. A recurring split price can
+                // lose its last digit if subtracted from a large price first.
+                let units = amount.number.abs();
+                let add = |sum: Decimal, unit: Decimal| {
+                    unit.checked_mul(units)
+                        .and_then(|value| sum.checked_add(value))
+                        .ok_or_else(overflow)
+                };
+                proceeds = add(proceeds, price.number)?;
+                basis = add(basis, cost.number)?;
             }
         }
-        let Some(currency) = quote else { continue };
-        if unresolved {
+        if quote.is_none() || unresolved {
             continue;
         }
-        let mut fees = tx.trade_fees;
-        if fees.is_zero() {
-            for p in &tx.postings {
-                if p.account.starts_with("Expenses:")
-                    && let Some(amount) = &p.amount
-                    && amount.currency == currency
-                    && amount.number > Decimal::ZERO
-                {
-                    fees = fees.checked_add(amount.number).ok_or_else(overflow)?;
-                }
-            }
-        }
+        let Some(FinancialEvent::Trade { fees, .. }) = tx.event else {
+            continue;
+        };
         if !sold && fees.is_zero() {
             continue;
         }
+        let gross = proceeds.checked_sub(basis).ok_or_else(overflow)?;
         let net = gross.checked_sub(fees).ok_or_else(overflow)?;
         for (key, value) in [("grossPnl", gross), ("feeTotal", fees), ("netPnl", net)] {
             tx.metadata.insert(key.into(), MetaValue::Number(value));
@@ -131,7 +129,22 @@ mod tests {
         )
         .with_posting(Posting::new("Income:Finance:Trading:PnL"));
 
+        use crate::model::transaction::{FinancialEvent, TradeDirection};
         let mut transactions = vec![buy, sell];
+        for (tx, (side, price, cash, delta)) in transactions.iter_mut().zip([
+            (TradeDirection::Buy, dec!(3.06), dec!(306.1), dec!(0.1)),
+            (TradeDirection::Sell, dec!(3.07), dec!(306.9), dec!(-0.1)),
+        ]) {
+            tx.event = Some(FinancialEvent::Trade {
+                side,
+                units: dec!(100),
+                price,
+                cash,
+                delta,
+                fees: dec!(0.1),
+                repo: false,
+            });
+        }
         annotate_trade_profit_metadata(&mut transactions).unwrap();
 
         assert_eq!(metadata_number(&transactions[0], "grossPnl"), Some(dec!(0)));
@@ -178,7 +191,15 @@ mod tests {
         .with_meta("tax", MetaValue::Number(dec!(0.02)));
 
         let mut transactions = vec![sell];
-        transactions[0].trade_fees = dec!(0.12);
+        transactions[0].event = Some(super::FinancialEvent::Trade {
+            side: crate::model::transaction::TradeDirection::Sell,
+            units: dec!(100),
+            price: dec!(3.07),
+            cash: dec!(306.88),
+            delta: dec!(-0.12),
+            fees: dec!(0.12),
+            repo: false,
+        });
         transactions[0]
             .metadata
             .insert("fee".into(), MetaValue::Number(dec!(500)));
@@ -218,6 +239,15 @@ mod tests {
         );
 
         let mut transactions = vec![unresolved_sell];
+        transactions[0].event = Some(super::FinancialEvent::Trade {
+            side: crate::model::transaction::TradeDirection::Sell,
+            units: dec!(100),
+            price: dec!(3.07),
+            cash: dec!(306.9),
+            delta: dec!(-0.1),
+            fees: dec!(0.1),
+            repo: false,
+        });
         annotate_trade_profit_metadata(&mut transactions).unwrap();
 
         assert_eq!(metadata_number(&transactions[0], "grossPnl"), None);

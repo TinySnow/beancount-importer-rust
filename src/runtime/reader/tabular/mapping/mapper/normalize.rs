@@ -14,15 +14,10 @@ pub(crate) fn normalize_cell_value(value: &str) -> String {
 ///
 /// 返回 `Some` 表示成功展开；`None` 表示输入不是该模式。
 fn strip_excel_quoted_literal(value: &str) -> Option<String> {
-    if !value.starts_with('=') {
-        return None;
-    }
-
-    let expression = value[1..].trim();
-    if expression.len() < 2 || !expression.starts_with('"') || !expression.ends_with('"') {
-        return None;
-    }
-
-    let inner = &expression[1..expression.len() - 1];
-    Some(inner.replace("\"\"", "\""))
+    let literal = value
+        .strip_prefix('=')?
+        .trim()
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    Some(literal.replace("\"\"", "\""))
 }

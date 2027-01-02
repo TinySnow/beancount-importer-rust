@@ -3,6 +3,7 @@ use crate::error::{ImporterError, ImporterResult};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputOverrides {
     pub date_format: Option<String>,
     pub decimal_places: Option<u32>,
@@ -37,13 +38,12 @@ impl OutputOverrides {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// 交易写出时使用的日期格式。
-    #[serde(default = "default_date_format")]
     pub date_format: String,
 
     /// 金额格式化时使用的小数位数。
-    #[serde(default = "default_decimal_places")]
     pub decimal_places: u32,
 
     /// 可选账户前缀。
@@ -52,7 +52,6 @@ pub struct OutputConfig {
     pub account_prefix: Option<String>,
 
     /// 是否为当前输出中的所有账户写出 `open` 指令。
-    #[serde(default)]
     pub emit_open_directives: bool,
 
     /// 可选 `open` 日期，格式为 `%Y-%m-%d`。
@@ -67,22 +66,12 @@ pub struct OutputConfig {
     pub booking_method: Option<String>,
 }
 
-/// `date_format` 字段默认值工厂函数。
-fn default_date_format() -> String {
-    "%Y-%m-%d".to_string()
-}
-
-/// `decimal_places` 字段默认值工厂函数。
-fn default_decimal_places() -> u32 {
-    2
-}
-
 impl Default for OutputConfig {
     /// 创建输出配置默认实例。
     fn default() -> Self {
         Self {
-            date_format: default_date_format(),
-            decimal_places: default_decimal_places(),
+            date_format: "%Y-%m-%d".into(),
+            decimal_places: 2,
             account_prefix: None,
             emit_open_directives: false,
             open_date: None,
@@ -92,6 +81,18 @@ impl Default for OutputConfig {
 }
 
 impl OutputConfig {
+    pub(crate) fn render_account<'a>(&self, account: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some(prefix) = &self.account_prefix
+            && account != prefix
+            && !account
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(':'))
+        {
+            return format!("{prefix}:{account}").into();
+        }
+        account.into()
+    }
+
     pub fn validate(&self) -> ImporterResult<()> {
         if self.decimal_places > 28 {
             return Err(ImporterError::Config(

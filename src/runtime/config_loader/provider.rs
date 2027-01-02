@@ -21,25 +21,18 @@ pub(super) fn load_provider_config(
     provider_name: &str,
     global_config: &GlobalConfig,
 ) -> ImporterResult<(ProviderConfig, Option<PathBuf>)> {
-    if path.exists() {
-        info!("Loading provider config: {}", path.display());
-        let mut config: ProviderConfig = load_yaml_file(path, "provider config")?;
-        config.normalize_default_group();
-        return Ok((config, Some(path.to_path_buf())));
-    }
-
-    let fallback_paths = provider_config_fallback_paths(provider_name);
-
-    for fallback in fallback_paths {
-        if fallback.exists() {
+    let defaults = PROVIDER_CATEGORY_DIRS
+        .into_iter()
+        .map(|category| PathBuf::from(format!("config/{category}/{provider_name}.yml")));
+    for file in std::iter::once(path.to_owned()).chain(defaults) {
+        if file.try_exists()? {
             info!(
-                "Provider config '{}' not found, using fallback: {}",
-                path.display(),
-                fallback.display()
+                "stage=config provider={provider_name} file={}",
+                file.display()
             );
-            let mut config: ProviderConfig = load_yaml_file(&fallback, "provider config")?;
+            let mut config: ProviderConfig = load_yaml_file(&file, "provider config")?;
             config.normalize_default_group();
-            return Ok((config, Some(fallback)));
+            return Ok((config, Some(file)));
         }
     }
 
@@ -62,20 +55,4 @@ pub(super) fn load_provider_config(
         provider_name
     );
     Ok((ProviderConfig::default(), None))
-}
-
-/// 生成 provider 配置候选路径。
-///
-/// 结果顺序反映查找优先级：`config/` 分层目录按类别依次尝试。
-fn provider_config_fallback_paths(provider_name: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-
-    for category in PROVIDER_CATEGORY_DIRS {
-        paths.push(PathBuf::from(format!(
-            "config/{}/{}.yml",
-            category, provider_name
-        )));
-    }
-
-    paths
 }

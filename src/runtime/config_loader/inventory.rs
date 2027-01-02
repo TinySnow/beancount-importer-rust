@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::model::config::provider::ProviderConfig;
 
@@ -8,21 +8,9 @@ use crate::model::config::provider::ProviderConfig;
 /// - Windows 盘符路径：`C:/...`、`C:\...`
 /// - Windows UNC 路径：`\\server\share\...`
 fn is_effectively_absolute_path(raw: &str) -> bool {
-    let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        return true;
-    }
-
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-    {
-        return true;
-    }
-
-    raw.starts_with("\\\\")
+    Path::new(raw).is_absolute()
+        || raw.starts_with("\\\\")
+        || matches!(raw.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
 /// 将 `inventory_seed_files` 的相对路径解析为相对配置文件目录的绝对路径。
@@ -33,22 +21,10 @@ pub(super) fn resolve_inventory_seed_paths(
     provider_config: &mut ProviderConfig,
     config_base_path: &Path,
 ) {
-    if provider_config.inventory_seed_files.is_empty() {
-        return;
+    let dir = config_base_path.parent().unwrap_or_else(|| Path::new("."));
+    for path in &mut provider_config.inventory_seed_files {
+        if !is_effectively_absolute_path(path) {
+            *path = dir.join(&*path).to_string_lossy().into_owned();
+        }
     }
-
-    let base_dir = config_base_path.parent().unwrap_or_else(|| Path::new("."));
-    provider_config.inventory_seed_files = provider_config
-        .inventory_seed_files
-        .iter()
-        .map(|raw| {
-            let candidate = PathBuf::from(raw);
-            if is_effectively_absolute_path(raw) {
-                candidate
-            } else {
-                base_dir.join(candidate)
-            }
-        })
-        .map(|path| path.to_string_lossy().to_string())
-        .collect();
 }

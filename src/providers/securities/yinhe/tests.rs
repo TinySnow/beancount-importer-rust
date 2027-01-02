@@ -92,8 +92,7 @@ fn builds_interest_rollover_transaction_into_interest_account() {
     let rule_engine = RuleEngine::new(provider_rules, global);
 
     let tx = build_yinhe_interest_rollover_transaction(
-        "yinhe",
-        "银河证券",
+        &super::YinheProvider,
         record,
         &rule_engine,
         &config,

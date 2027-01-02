@@ -5,12 +5,12 @@
 //! - 非第一行才是真正表头；
 //! - 日期/时间单元格为 Excel 序列值。
 //!
-//! 本模块负责把上述差异归一化到统一的 `TabularData`，供映射层复用。
+//! 首张工作表由 calamine 加载，各行按需转换并传给映射层。
 
-use std::path::Path;
+use std::{fs::File, io::BufReader, ops::Range, path::Path};
 
-use calamine::{Data, Reader, open_workbook_auto};
-use log::{debug, info, warn};
+use calamine::{Cell, Data, DataRef, Reader, Sheets, open_workbook_auto};
+use log::info;
 
 use crate::{
     error::{ImporterError, ImporterResult},
@@ -18,220 +18,240 @@ use crate::{
     utils::time::format_excel_datetime_serial,
 };
 
-use crate::runtime::reader::tabular::{
-    TabularRecordReader,
-    table::{RowData, TabularData},
-};
+use crate::runtime::reader::tabular::{Emit, RowData, TabularRecordReader};
+
+type Workbook = Sheets<BufReader<File>>;
+
+fn sheet_error(error: impl std::fmt::Display) -> ImporterError {
+    ImporterError::Config(format!("cannot read first worksheet: {error}"))
+}
+
+// The declared dimension may be stale or reflect formatting alone. Like
+// Range::from_sparse, use only actual values, including empty text cells.
+fn cells<'a>(
+    book: &'a mut Workbook,
+    name: &str,
+) -> ImporterResult<impl Iterator<Item = ImporterResult<Cell<DataRef<'a>>>> + 'a> {
+    let mut next: Box<dyn FnMut() -> ImporterResult<Option<Cell<DataRef<'a>>>> + 'a> = match book {
+        Sheets::Xlsx(sheet) => {
+            let mut reader = sheet.worksheet_cells_reader(name).map_err(sheet_error)?;
+            Box::new(move || reader.next_cell().map_err(sheet_error))
+        }
+        Sheets::Xlsb(sheet) => {
+            let mut reader = sheet.worksheet_cells_reader(name).map_err(sheet_error)?;
+            Box::new(move || reader.next_cell().map_err(sheet_error))
+        }
+        _ => return Err(sheet_error("unsupported cell reader")),
+    };
+    Ok(std::iter::from_fn(move || next().transpose())
+        .filter(|cell| !matches!(cell, Ok(c) if c.get_value() == &DataRef::Empty)))
+}
+
+fn sheet_rows<'a>(
+    book: &'a mut Workbook,
+    name: &str,
+    bounds: Range<usize>,
+) -> ImporterResult<Box<dyn Iterator<Item = ImporterResult<RowData>> + 'a>> {
+    if !matches!(book, Sheets::Xlsx(_) | Sheets::Xlsb(_)) {
+        let range = book.worksheet_range(name).map_err(sheet_error)?;
+        let first = range.start().map_or(1, |(row, _)| row as usize + 1);
+        return Ok(Box::new((0..range.height()).map(move |i| {
+            Ok(RowData {
+                line_no: first + i,
+                cells: range[i]
+                    .iter()
+                    .map(TabularRecordReader::normalize_spreadsheet_cell)
+                    .collect(),
+            })
+        })));
+    }
+    // Calamine consumes </sheetData> on the first None. Never poll it again.
+    let mut cells = cells(book, name)?.fuse().peekable();
+    let mut previous = 0;
+    Ok(Box::new(std::iter::from_fn(move || {
+        let mut row = RowData {
+            line_no: 0,
+            cells: Vec::new(),
+        };
+        while let Some(cell) = cells.next_if(|cell| {
+            row.line_no == 0
+                || cell
+                    .as_ref()
+                    .is_ok_and(|c| c.get_position().0 as usize + 1 == row.line_no)
+        }) {
+            let cell = match cell {
+                Ok(cell) => cell,
+                Err(e) => return Some(Err(e)),
+            };
+            let (r, c) = cell.get_position();
+            let line = r as usize + 1;
+            if line <= previous || c >= 16384 || (c as usize) < bounds.start {
+                return Some(Err(sheet_error(format!(
+                    "invalid cell position at line {line}"
+                ))));
+            }
+            row.line_no = line;
+            let col = c as usize - bounds.start;
+            if row.cells.len() <= col {
+                row.cells.resize_with(col + 1, String::new);
+            }
+            row.cells[col] = match cell.get_value() {
+                DataRef::SharedString(v) => TabularRecordReader::normalize_text(v),
+                DataRef::String(v) => TabularRecordReader::normalize_text(v),
+                value => TabularRecordReader::normalize_spreadsheet_cell(&value.clone().into()),
+            };
+        }
+        if row.line_no == 0 {
+            return None;
+        }
+        previous = row.line_no;
+        if bounds.len() > row.cells.len() {
+            row.cells.resize_with(bounds.len(), String::new);
+        }
+        Some(Ok(row))
+    })))
+}
 
 impl TabularRecordReader {
-    /// 读取电子表格（XLS/XLSX）并转换为统一表格结构。
-    ///
-    /// # 参数
-    /// - `path`：电子表格路径。
-    /// - `mapping`：字段映射配置，用于辅助自动识别表头行。
-    ///
-    /// # 返回值
-    /// 返回归一化后的内部 `TabularData`。
-    ///
-    /// # 错误
-    /// 工作簿无法打开、工作表读取失败等配置/输入错误。
-    pub(in crate::runtime::reader::tabular) fn read_spreadsheet_table(
+    /// 将首张工作表逐行交给映射层，保留工作表原始行号。
+    pub(in crate::runtime::reader::tabular) fn read_spreadsheet(
         &self,
         path: &Path,
         mapping: Option<&FieldMapping>,
-    ) -> ImporterResult<TabularData> {
-        info!("Detected spreadsheet input, using workbook reader");
-
-        let mut workbook = open_workbook_auto(path).map_err(|error| {
-            let hint = if path
+        emit: &mut Emit<'_>,
+    ) -> ImporterResult<()> {
+        // Some brokerage exports are GBK TSV files carrying an .xls extension.
+        // Only use the text reader for a configured tab delimiter and a text header.
+        if self.tabular_options.delimiter == '\t'
+            && path
                 .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("xls"))
-                .unwrap_or(false)
-            {
-                "\n  Hint: this file may be an HTML export disguised as .xls. \
-                 Try opening it in Excel/WPS and saving as .xlsx, \
-                 or use the .xlsx version if available."
-            } else {
-                ""
-            };
-            ImporterError::Config(format!(
-                "Failed to open spreadsheet file '{}': {}{}",
-                path.display(),
-                error,
-                hint
-            ))
-        })?;
-
-        let Some(sheet_name) = workbook.sheet_names().first().cloned() else {
-            warn!("No worksheet found in spreadsheet file: {}", path.display());
-            return Ok(TabularData {
-                source_name: "XLSX",
-                headers: Vec::new(),
-                rows: Vec::new(),
-                pre_parse_errors: 0,
-            });
-        };
-
-        let range = workbook.worksheet_range(&sheet_name).map_err(|error| {
-            ImporterError::Config(format!(
-                "Failed to read worksheet '{}' from '{}': {}",
-                sheet_name,
-                path.display(),
-                error
-            ))
-        })?;
-
-        let row_offset = range.start().map_or(0, |(row, _)| row as usize);
-        let raw_rows = range
-            .rows()
-            .map(|row| {
-                row.iter()
-                    .map(Self::normalize_spreadsheet_cell)
-                    .collect::<Vec<String>>()
-            })
-            .skip(self.skip_lines)
-            .collect::<Vec<Vec<String>>>();
-
-        if raw_rows.is_empty() {
-            warn!(
-                "No data lines found in worksheet '{}' after skipping {} lines",
-                sheet_name, self.skip_lines
-            );
-            return Ok(TabularData {
-                source_name: "XLSX",
-                headers: Vec::new(),
-                rows: Vec::new(),
-                pre_parse_errors: 0,
-            });
-        }
-
-        let (headers, rows) = if self.has_header {
-            // XLSX 常见“前几行是说明文字”的情况：根据映射配置自动选择最像表头的那一行。
-            let header_row_offset = self.select_xlsx_header_row(&raw_rows, mapping).ok_or_else(||
-                ImporterError::Config(format!("no matching header in worksheet '{sheet_name}', check mapping and skip_header_lines={}",self.skip_lines))
-            )?;
-            let headers = raw_rows
-                .get(header_row_offset)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|header| header.trim().to_string())
-                .collect::<Vec<_>>();
-
-            info!(
-                "XLSX headers (row {}, {} columns): {:?}",
-                header_row_offset + self.skip_lines + 1,
-                headers.len(),
-                headers
-            );
-
-            let rows = raw_rows
-                .into_iter()
-                .skip(header_row_offset + 1)
-                .enumerate()
-                .map(|(index, cells)| RowData {
-                    line_no: index + row_offset + self.skip_lines + header_row_offset + 2,
-                    cells,
-                })
-                .collect::<Vec<_>>();
-
-            (headers, rows)
-        } else {
-            debug!("No header row in XLSX, generated positional headers");
-            let headers = Self::build_positional_headers();
-            let rows = raw_rows
-                .into_iter()
-                .enumerate()
-                .map(|(index, cells)| RowData {
-                    line_no: index + row_offset + self.skip_lines + 1,
-                    cells,
-                })
-                .collect::<Vec<_>>();
-            (headers, rows)
-        };
-
-        Ok(TabularData {
-            source_name: "XLSX",
-            headers,
-            rows,
-            pre_parse_errors: 0,
-        })
-    }
-
-    /// 在开启表头模式时，自动识别最可能的 XLSX 表头行。
-    ///
-    /// 若未提供映射配置，则默认第一行是表头。
-    fn select_xlsx_header_row(
-        &self,
-        rows: &[Vec<String>],
-        mapping: Option<&FieldMapping>,
-    ) -> Option<usize> {
-        let Some(mapping) = mapping else {
-            return Some(0);
-        };
-        if mapping.extra_fields.is_empty()
-            && Self::mapped_specs(mapping)
-                .iter()
-                .all(|(_, spec)| spec.is_none())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
         {
-            return Some(0);
-        }
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| (index, self.xlsx_header_match_score(mapping, row)))
-            .filter(|(_, score)| *score > 0)
-            .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))
-            .map(|(index, _)| index)
-    }
-
-    /// 计算某一行作为 XLSX 表头时与映射配置的匹配分数。
-    ///
-    /// 计分规则：
-    /// - 命中一个标准映射列 +1；
-    /// - 命中一个 `extra_fields` 映射列 +1。
-    pub(in crate::runtime::reader::tabular) fn xlsx_header_match_score(
-        &self,
-        mapping: &FieldMapping,
-        row: &[String],
-    ) -> usize {
-        let normalized = row.iter().map(|value| value.trim()).collect::<Vec<_>>();
-
-        let mut score = 0usize;
-
-        for (_, spec) in Self::mapped_specs(mapping) {
-            if let Some(spec) = spec
-                && normalized
-                    .iter()
-                    .any(|header| *header == spec.column_name())
-            {
-                score += 1;
+            use std::io::BufRead;
+            let mut reader = BufReader::new(File::open(path)?);
+            let head = reader
+                .fill_buf()?
+                .split(|&b| b == b'\n')
+                .next()
+                .unwrap_or_default();
+            if head.contains(&b'\t') && !head.contains(&0) && !head.starts_with(b"PK") {
+                info!("stage=header format=tsv extension=xls");
+                return self.read_csv(path, mapping, emit);
             }
         }
-
-        for column in mapping.extra_fields.values() {
-            if normalized.contains(&column.as_str()) {
-                score += 1;
+        let mut workbook = open_workbook_auto(path).map_err(|e| ImporterError::Config(format!(
+            "Failed to open spreadsheet file: {e}. For text .xls exports check delimiter and encoding, or save as .xlsx"
+        )))?;
+        let name = workbook
+            .sheet_names()
+            .into_iter()
+            .next()
+            .ok_or_else(|| ImporterError::Config("spreadsheet has no worksheets".into()))?;
+        // Positional columns and exact legacy layouts depend on the whole
+        // sheet's occupied width. Named columns can stream at absolute offsets.
+        let mut bounds = 0..0;
+        if (!self.has_header || matches!(self.preset.as_deref(), Some("alipay" | "ccb")))
+            && matches!(workbook, Sheets::Xlsx(_) | Sheets::Xlsb(_))
+        {
+            bounds.start = usize::MAX;
+            for cell in cells(&mut workbook, &name)? {
+                let col = cell?.get_position().1 as usize;
+                if col >= 16384 {
+                    return Err(sheet_error("column outside Excel range"));
+                }
+                bounds.start = bounds.start.min(col);
+                bounds.end = bounds.end.max(col + 1);
             }
         }
-
-        score
+        let mut rows = sheet_rows(&mut workbook, &name, bounds.clone())?;
+        let mut first = None;
+        let mut skip = self.skip_lines;
+        let mut headers = Vec::new();
+        if self.has_header {
+            let search = mapping.filter(|m| Self::has_header_mapping_columns(m));
+            let full = search.map_or(1, |m| Self::header_columns(m).count());
+            let mut high = 0;
+            let mut last = 0;
+            // Include earlier rows when a bank shortens its preamble. Never
+            // discard a matching header solely because of the configured skip.
+            for row in rows.by_ref() {
+                let row = row?;
+                let i = row.line_no - *first.get_or_insert(row.line_no);
+                last = i;
+                if i > self.skip_lines && high == full {
+                    break;
+                }
+                let score = search.map_or(usize::from(i == self.skip_lines), |m| {
+                    self.header_score(m, &row.cells)
+                });
+                if score > high || (score == high && i == self.skip_lines) {
+                    skip = i;
+                    high = score;
+                    headers = row.cells;
+                }
+                if high == usize::MAX || (i >= self.skip_lines && high == full) {
+                    break;
+                }
+            }
+            if high == 0 {
+                return Err(ImporterError::Config(if search.is_some() {
+                    format!(
+                        "no matching header in first worksheet, check mapping and skip_header_lines={skip}"
+                    )
+                } else {
+                    format!("no worksheet header after skip_header_lines={skip}")
+                }));
+            }
+            info!(
+                "stage=header format=excel line={} columns={}",
+                first.unwrap_or(1) + skip,
+                headers.len()
+            );
+            // A partial match or earlier header can require a second pass.
+            // No callbacks have run, so the selected data rows are emitted once.
+            if last != skip {
+                drop(rows);
+                rows = sheet_rows(&mut workbook, &name, bounds)?;
+            }
+            skip += 1;
+        } else {
+            headers = Self::build_positional_headers();
+        }
+        let mut rows = rows.filter(move |row| match row {
+            Ok(row) => row.line_no - *first.get_or_insert(row.line_no) >= skip,
+            Err(_) => true,
+        });
+        self.map_rows(
+            "XLSX",
+            &headers,
+            mapping,
+            |row| {
+                let Some(next) = rows.next() else {
+                    return Ok(false);
+                };
+                *row = next?;
+                Ok(true)
+            },
+            emit,
+        )
     }
 
-    /// 将科学计数法字符串中代表整数的值还原为完整数字。
-    ///
-    /// 仅对含 `E`/`e` 且解析后无小数部分的有限浮点数生效。
-    /// 常规字符串不受影响。
+    fn normalize_text(value: &str) -> String {
+        let trimmed = value.trim();
+        // XLSX 中将大整数存为文本时可能以科学计数法写出
+        // （如 "2.40599E+11"），此处还原为完整整数格式。
+        Self::normalize_scientific_integer_string(trimmed).unwrap_or_else(|| trimmed.to_owned())
+    }
+
     fn normalize_scientific_integer_string(s: &str) -> Option<String> {
         if !s.contains(['E', 'e']) {
             return None;
         }
-        let value: f64 = s.parse().ok()?;
-        if value.is_finite() && value.fract() == 0.0 {
-            Some(format!("{:.0}", value))
-        } else {
-            None
-        }
+        let value = rust_decimal::Decimal::from_scientific(s).ok()?;
+        value
+            .fract()
+            .is_zero()
+            .then(|| value.normalize().to_string())
     }
 
     /// 规范化电子表格单元格文本。
@@ -243,13 +263,7 @@ impl TabularRecordReader {
         match cell {
             Data::DateTime(datetime) => format_excel_datetime_serial(datetime.as_f64()),
             Data::DateTimeIso(value) | Data::DurationIso(value) | Data::String(value) => {
-                let trimmed = value.trim();
-                // XLSX 中将大整数存为文本时可能以科学计数法写出
-                // （如 "2.40599E+11"），此处还原为完整整数格式。
-                if let Some(normalized) = Self::normalize_scientific_integer_string(trimmed) {
-                    return normalized;
-                }
-                trimmed.to_string()
+                Self::normalize_text(value)
             }
             Data::Float(value) => {
                 let value = *value;

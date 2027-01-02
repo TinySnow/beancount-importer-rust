@@ -11,18 +11,27 @@ pub(crate) fn load_yaml_file<T>(path: &Path, label: &str) -> ImporterResult<T>
 where
     T: DeserializeOwned,
 {
-    let content = fs::read_to_string(path).map_err(|e| {
+    load_yaml_source(path, label).map(|(value, _)| value)
+}
+
+pub(super) fn load_yaml_source<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> ImporterResult<(T, String)> {
+    let source = fs::read_to_string(path).map_err(|e| {
         ImporterError::Io(e).with_context(format!("Failed to read {}: {}", label, path.display()))
     })?;
 
     // 某些 YAML 文件可能包含 BOM，解析前先剥离。
-    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let content = source.strip_prefix('\u{feff}').unwrap_or(&source);
 
-    serde_yaml::from_str(content).map_err(|e| {
-        ImporterError::Yaml(e).with_context(format!(
-            "Failed to parse {}: {}",
-            label,
-            path.display()
-        ))
-    })
+    serde_yaml::from_str(content)
+        .map(|value| (value, source))
+        .map_err(|e| {
+            ImporterError::Yaml(e).with_context(format!(
+                "Failed to parse {}: {}",
+                label,
+                path.display()
+            ))
+        })
 }

@@ -22,43 +22,132 @@
 //! ```
 
 use crate::error::{ImporterError, ImporterResult};
-use encoding_rs::Encoding;
-use std::{fs::File, io::Read};
+use encoding_rs::{Decoder, DecoderResult, Encoding, UTF_8};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek},
+};
 
 /// Reject invalid input instead of recording replacement characters in account data.
-pub fn decode_file(mut file: File, name: &str) -> ImporterResult<String> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let label = name.trim().to_ascii_uppercase();
-    if matches!(label.as_str(), "AUTO" | "UTF-8" | "UTF8") {
-        bytes = match String::from_utf8(bytes) {
-            Ok(mut s) => {
-                if s.starts_with('\u{feff}') {
-                    s.drain(..3);
-                }
-                return Ok(s);
-            }
-            Err(error) => error.into_bytes(),
+pub fn decode_file(file: File, name: &str) -> ImporterResult<String> {
+    let mut text = String::new();
+    Decoded::open(&file, name)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Fixed-size transcoding buffer. A complete validation pass for AUTO prevents
+/// switching encoding or replaying callbacks after a late invalid byte.
+pub(crate) struct Decoded<'a> {
+    file: BufReader<&'a File>,
+    decoder: Decoder,
+    bytes: Box<[u8; 16384]>,
+    start: usize,
+    end: usize,
+    done: bool,
+    consumed: u64,
+}
+
+impl<'a> Decoded<'a> {
+    pub(crate) fn open(mut file: &'a File, name: &str) -> ImporterResult<Self> {
+        let start = file.stream_position()?;
+        let label = name.trim().to_ascii_uppercase();
+        let make = |encoding: &'static Encoding| Self {
+            file: BufReader::new(file),
+            decoder: if encoding == UTF_8 {
+                encoding.new_decoder_with_bom_removal()
+            } else {
+                encoding.new_decoder()
+            },
+            bytes: Box::new([0; 16384]),
+            start: 0,
+            end: 0,
+            done: false,
+            consumed: 0,
         };
-        if label != "AUTO" {
-            log::warn!("stage=decode encoding=UTF-8 invalid, detecting legacy encoding");
+        if !matches!(label.as_str(), "AUTO" | "UTF-8" | "UTF8") {
+            return Encoding::for_label(label.as_bytes())
+                .map(make)
+                .ok_or_else(|| {
+                    ImporterError::Config(format!("unknown tabular_options.encoding '{name}'"))
+                });
         }
-        for encoding in [encoding_rs::GBK, encoding_rs::GB18030, encoding_rs::BIG5] {
-            let (decoded, _, errors) = encoding.decode(&bytes);
-            if !errors {
-                return Ok(decoded.into_owned());
+        for encoding in [
+            UTF_8,
+            encoding_rs::GBK,
+            encoding_rs::GB18030,
+            encoding_rs::BIG5,
+        ] {
+            let result = io::copy(&mut make(encoding), &mut io::sink());
+            file.seek(io::SeekFrom::Start(start))?;
+            match result {
+                Ok(_) => return Ok(make(encoding)),
+                Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e.into()),
+                _ if encoding == UTF_8 && label != "AUTO" => {
+                    log::warn!("stage=decode encoding=UTF-8 invalid, detecting legacy encoding")
+                }
+                _ => {}
             }
         }
-    } else {
-        let encoding = Encoding::for_label(label.as_bytes()).ok_or_else(|| {
-            ImporterError::Config(format!("unknown tabular_options.encoding '{name}'"))
-        })?;
-        let (decoded, _, errors) = encoding.decode(&bytes);
-        if !errors {
-            return Ok(decoded.into_owned());
-        }
+        Err(ImporterError::Config(format!(
+            "cannot decode input with encoding '{name}', check tabular_options.encoding"
+        )))
     }
-    Err(ImporterError::Config(format!(
-        "cannot decode input with encoding '{name}', check tabular_options.encoding"
-    )))
+
+    /// Start counting decoded byte offsets at the parser's current origin.
+    pub(crate) fn reset_offset(&mut self) -> &mut Self {
+        self.consumed = 0;
+        self
+    }
+
+    /// Inspect a boundary in the most recently delivered buffer, before refill.
+    pub(crate) fn byte_before(&self, offset: u64) -> Option<u8> {
+        let ahead = self.consumed.checked_sub(offset)? as usize;
+        self.start.checked_sub(ahead + 1).map(|i| self.bytes[i])
+    }
+
+    pub(crate) fn restart(&mut self) -> io::Result<()> {
+        self.file.rewind()?;
+        self.decoder = self.decoder.encoding().new_decoder();
+        self.start = 0;
+        self.end = 0;
+        self.done = false;
+        self.consumed = 0;
+        Ok(())
+    }
+}
+
+impl BufRead for Decoded<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.start == self.end && !self.done {
+            let input = self.file.fill_buf()?;
+            let last = input.is_empty();
+            let (result, read, written) =
+                self.decoder
+                    .decode_to_utf8_without_replacement(input, &mut self.bytes[..], last);
+            if matches!(result, DecoderResult::Malformed(..)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stage=decode invalid input, check tabular_options.encoding",
+                ));
+            }
+            self.file.consume(read);
+            self.done = last && result == DecoderResult::InputEmpty;
+            self.start = 0;
+            self.end = written;
+        }
+        Ok(&self.bytes[self.start..self.end])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        self.consumed += n as u64;
+    }
+}
+
+impl Read for Decoded<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
 }

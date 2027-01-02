@@ -39,7 +39,8 @@ fn slow_tcp_consumer_gets_exact_bytes_and_flush_timeout_is_not_success() {
         chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
         "账单 \"分录\"",
     );
-    let rows = vec![tx; 512];
+    // Cross several 64 KiB output blocks and exercise the final short block.
+    let rows = vec![tx; 3500];
     let mut expected = Vec::new();
     writer.write(&rows, &mut expected).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -82,4 +83,44 @@ fn slow_tcp_consumer_gets_exact_bytes_and_flush_timeout_is_not_success() {
         writer.write(&rows, &mut stalled).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
+}
+
+#[test]
+fn partial_write_followed_by_disconnect_or_zero_progress_fails() {
+    struct Dropped {
+        left: usize,
+        disconnect: bool,
+    }
+    impl Write for Dropped {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.left == 0 && self.disconnect {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let n = self.left.min(data.len());
+            self.left -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let writer = BeancountWriter::new(Default::default());
+    let tx = Transaction::new(chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(), "test");
+    for (disconnect, error) in [
+        (true, io::ErrorKind::ConnectionReset),
+        (false, io::ErrorKind::WriteZero),
+    ] {
+        let mut sink = Dropped {
+            left: 13,
+            disconnect,
+        };
+        assert_eq!(
+            writer
+                .write(std::slice::from_ref(&tx), &mut sink)
+                .unwrap_err()
+                .kind(),
+            error
+        );
+        assert_eq!(sink.left, 0);
+    }
 }

@@ -42,22 +42,34 @@ pub enum MetaValue {
     Amount(Amount),
 }
 
-pub(crate) fn escape_string(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.contains(['\\', '"', '\n', '\r']) {
-        return raw.into();
+/// Write unchanged spans directly, without building a copy for each escape.
+pub(crate) struct Escaped<'a>(pub &'a str);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut start = 0;
+        for (i, b) in self.0.bytes().enumerate() {
+            let escaped = match b {
+                b'\\' => "\\\\",
+                b'"' => "\\\"",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                _ => continue,
+            };
+            // Every delimiter is ASCII and therefore a UTF-8 boundary.
+            f.write_str(&self.0[start..i])?;
+            f.write_str(escaped)?;
+            start = i + 1;
+        }
+        f.write_str(&self.0[start..])
     }
-    raw.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .into()
 }
 
 impl fmt::Display for MetaValue {
     /// 按 Beancount 友好的文本格式输出元数据值。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MetaValue::String(s) => write!(f, "\"{}\"", escape_string(s)),
+            MetaValue::String(s) => write!(f, "\"{}\"", Escaped(s)),
             MetaValue::Number(n) => write!(f, "{}", n),
             MetaValue::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
             MetaValue::Date(d) => write!(f, "{}", d.format("%Y-%m-%d")),

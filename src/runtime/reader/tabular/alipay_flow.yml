@@ -1,0 +1,14 @@
+date: 时间
+reference: 流水号
+payee: 名称
+narration: 备注
+income_amount: 收入
+expense_amount: 支出
+extra_fields:
+  payTime: 时间
+  peer: 名称
+  note: 备注
+  creditAccount: 收入
+  debitAccount: 支出
+  balance: 账户余额（元）
+  method: 资金渠道

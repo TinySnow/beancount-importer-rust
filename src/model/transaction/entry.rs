@@ -47,9 +47,9 @@ use std::collections::HashMap;
 /// 该类型采用 builder 风格 API，便于在解析或规则映射阶段逐步构建对象。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
-    /// Statement fees used for profit calculations. Output metadata is untrusted.
+    /// Only populated during import. A serialized ledger cannot supply trusted events.
     #[serde(skip)]
-    pub(crate) trade_fees: rust_decimal::Decimal,
+    pub(crate) event: Option<super::FinancialEvent>,
     /// 交易日期（`YYYY-MM-DD`）。
     pub date: NaiveDate,
     /// 交易标记（`*` 已确认，`!` 待确认）。
@@ -105,7 +105,7 @@ impl Transaction {
     pub fn new(date: NaiveDate, narration: impl Into<String>) -> Self {
         Self {
             date,
-            trade_fees: rust_decimal::Decimal::ZERO,
+            event: None,
             flag: default_flag(),
             payee: None,
             narration: narration.into(),
@@ -114,6 +114,11 @@ impl Transaction {
             postings: Vec::new(),
             metadata: HashMap::new(),
         }
+    }
+
+    /// Import facts are read-only. Manually constructed transactions have no event.
+    pub fn event(&self) -> Option<&super::FinancialEvent> {
+        self.event.as_ref()
     }
 
     /// 设置交易对手（`payee`）。
@@ -300,24 +305,17 @@ impl Transaction {
         // 先按币种累计金额，避免不同币种互相抵消带来的误判。
         let mut balances: HashMap<&str, rust_decimal::Decimal> = HashMap::new();
 
+        let mut missing = false;
         for posting in &self.postings {
-            if let Some(ref amount) = posting.amount {
+            if let Some(amount) = &posting.amount {
                 *balances.entry(&amount.currency).or_default() += amount.number;
+            } else if missing {
+                return false;
+            } else {
+                missing = true;
             }
         }
-
-        // Beancount 仅能自动推导一个缺失金额；超过一个将产生歧义。
-        let empty_amount_count = self.postings.iter().filter(|p| p.amount.is_none()).count();
-
-        if empty_amount_count > 1 {
-            return false;
-        }
-
-        if empty_amount_count == 1 {
-            return true;
-        }
-
-        // 所有币种净额都为 0 时才平衡。
-        balances.values().all(|b| b.is_zero())
+        // Beancount 可自动推导一个缺失金额。
+        missing || balances.values().all(|b| b.is_zero())
     }
 }

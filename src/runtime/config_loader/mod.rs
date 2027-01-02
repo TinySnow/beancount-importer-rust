@@ -33,7 +33,10 @@ pub struct LoadedConfig {
     pub provider: ProviderConfig,
     /// 字段映射配置（用于源数据列到标准字段的映射）。
     pub mapping: FieldMapping,
+    pub reader: super::reader::tabular::TabularRecordReader,
     pub output: OutputConfig,
+    pub files: [Option<std::path::PathBuf>; 3],
+    pub seeds: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 /// 按约定优先级加载全局/供应商/映射配置。
@@ -53,7 +56,7 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
     let normalized_provider = cli.provider.as_deref().unwrap_or("").to_lowercase();
 
     // 先加载全局配置，后续配置合并需要它。
-    let (global_config, global_config_path) =
+    let (mut global_config, global_config_path) =
         global::load_global_config(cli.global_config.as_deref())?;
 
     // 再加载供应商配置，并叠加全局默认字段。
@@ -79,19 +82,19 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
             "inventory_seed_files requires output.booking_method FIFO".into(),
         ));
     }
-    let opts = &provider_config.tabular_options;
-    if !opts.delimiter.is_ascii()
-        || !opts.quote.is_ascii()
-        || opts.delimiter == opts.quote
-        || opts.comment.is_some_and(|ch| !ch.is_ascii())
-    {
-        return Err(ImporterError::Config("tabular_options delimiter and quote must be distinct ASCII characters, comment must be ASCII".into()));
-    }
     for rule in global_config
         .global_rules
-        .iter()
-        .chain(provider_config.rules.iter())
+        .iter_mut()
+        .chain(provider_config.rules.iter_mut())
     {
+        use crate::model::rule::condition_operator::ConditionOperator;
+        rule.action.metadata = crate::providers::shared::transaction_enricher::rule_metadata(
+            &normalized_provider,
+            &rule.action.metadata,
+        )?;
+        if rule.conditions.iter().any(|condition|matches!(&condition.operator,ConditionOperator::Between{min,max} if min > max)) {
+            return Err(ImporterError::Config(format!("rule {:?} between requires min <= max",rule.name)));
+        }
         if rule.conditions.is_empty()
             || rule
                 .conditions
@@ -111,18 +114,31 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
         .unwrap_or(cli.config.as_path());
 
     inventory::resolve_inventory_seed_paths(&mut provider_config, mapping_base_path);
-    let field_mapping = mapping::load_field_mapping(
+    let (field_mapping, mapping_path, stock) = mapping::load_field_mapping(
         cli.mapping.as_deref(),
         &provider_config,
         &normalized_provider,
         mapping_base_path,
     )?;
 
+    let reader = super::reader::tabular::TabularRecordReader::prepare(
+        &provider_config,
+        cli.strict,
+        &field_mapping,
+        stock.then_some(normalized_provider),
+    )?;
+    let seeds = super::inventory::seed::loader::seed_files(
+        &provider_config.inventory_seed_files,
+        &provider_config.inventory_seed_exclude_dirs,
+    )?;
     Ok(LoadedConfig {
+        files: [global_config_path, provider_config_path, mapping_path],
+        seeds,
         output,
         global: global_config,
         provider: provider_config,
         mapping: field_mapping,
+        reader,
     })
 }
 

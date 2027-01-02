@@ -31,14 +31,7 @@ pub(super) enum Direction {
     Out,
 }
 
-/// 证券交易方向语义。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TradeDirection {
-    /// 买入方向。
-    Buy,
-    /// 卖出方向。
-    Sell,
-}
+pub(super) use crate::model::transaction::TradeDirection;
 
 /// 从手续费账户推导舍入差异账户。
 ///
@@ -70,11 +63,7 @@ pub(super) fn classify_transaction_kind(
         return TransactionKind::CashIncome;
     }
 
-    if symbol.filter(|value| !value.trim().is_empty()).is_some() {
-        return TransactionKind::SecurityTrade;
-    }
-
-    if is_cash_transfer_keyword(transaction_type) {
+    if symbol.is_none_or(|v| v.trim().is_empty()) && is_cash_transfer_keyword(transaction_type) {
         return TransactionKind::CashTransfer;
     }
 
@@ -86,46 +75,34 @@ pub(super) fn classify_transaction_kind(
 /// 保守匹配：只识别明确的分红语义，并排除送转股、红利再投资等会改变
 /// 持仓数量的事件，避免把回购/送股误当成现金收入。
 fn is_cash_income_keyword(transaction_type: Option<&str>) -> bool {
-    let Some(raw) = transaction_type
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(raw) = transaction_type else {
         return false;
     };
-
     let normalized = raw.to_ascii_lowercase();
-
     // 送转股、红利再投资会改变持仓，不是纯现金收入。
-    if raw.contains("再投资")
-        || raw.contains("送股")
-        || raw.contains("转增")
-        || raw.contains("红股")
-        || normalized.contains("reinvest")
-        || normalized.contains("stock dividend")
-    {
-        return false;
-    }
-
-    raw.contains("红利")
-        || raw.contains("股息")
-        || raw.contains("分红")
-        || raw.contains("派息")
-        || normalized.contains("dividend")
+    let contains = |keywords: &[&str]| keywords.iter().any(|k| normalized.contains(k));
+    contains(&["红利", "股息", "分红", "派息", "dividend"])
+        && !contains(&[
+            "再投资",
+            "送股",
+            "转增",
+            "红股",
+            "reinvest",
+            "stock dividend",
+        ])
 }
 
 /// 判断交易类型是否包含“银证转账”关键词。
 ///
 /// 只做关键字命中，不做更深语义分析；调用方负责兜底路径。
 fn is_cash_transfer_keyword(transaction_type: Option<&str>) -> bool {
-    transaction_type
-        .map(|value| {
-            value.contains("银行转证券")
-                || value.contains("证券转银行")
-                || value.contains("银证转账")
-                || value.contains("银证转入")
-                || value.contains("银证转出")
-        })
-        .unwrap_or(false)
+    transaction_type.is_some_and(|value| {
+        value.contains("银行转证券")
+            || value.contains("证券转银行")
+            || value.contains("银证转账")
+            || value.contains("银证转入")
+            || value.contains("银证转出")
+    })
 }
 
 /// 推断现金划转方向。
@@ -164,8 +141,11 @@ pub(super) fn infer_transfer_direction(
 /// - `Assets:Broker:Futu:Cash` -> 保持不变
 pub(super) fn derive_cash_account(default_asset_account: Option<&str>) -> String {
     if let Some(account) = default_asset_account.map(str::trim) {
-        if account.ends_with(":Cash") {
+        if account.ends_with(":Cash") || account.ends_with(":人民币资产") {
             return account.to_string();
+        }
+        if let Some(prefix) = account.strip_suffix(":证券资产") {
+            return format!("{prefix}:人民币资产");
         }
         if let Some(prefix) = account.strip_suffix(":Securities") {
             return format!("{}:Cash", prefix);
@@ -173,6 +153,13 @@ pub(super) fn derive_cash_account(default_asset_account: Option<&str>) -> String
     }
 
     "Assets:Broker:Cash".to_string()
+}
+
+pub(crate) fn broker_cash(config: &crate::model::config::provider::ProviderConfig) -> String {
+    config
+        .securities_cash_account()
+        .map(str::to_owned)
+        .unwrap_or_else(|| derive_cash_account(config.default_asset_account.as_deref()))
 }
 
 /// 推断证券交易方向。
@@ -191,53 +178,36 @@ pub(super) fn infer_trade_direction(
     {
         let normalized = raw.to_ascii_lowercase();
 
-        if normalized.contains("sell")
-            || raw.contains("卖")
+        let sell = normalized.contains("sell")
+            || raw.contains('卖')
             || raw.contains("赎回")
-            || raw.contains("购回")
-        {
-            return Some(TradeDirection::Sell);
-        }
-
-        if normalized.contains("buy")
-            || raw.contains("买")
+            || raw.contains("购回");
+        let buy = normalized.contains("buy")
+            || raw.contains('买')
             || raw.contains("申购")
-            || raw.contains("回购")
-        {
-            return Some(TradeDirection::Buy);
-        }
-
-        return None;
+            || (raw.contains("回购") && !raw.contains("购回"));
+        return match (sell, buy) {
+            (true, false) => Some(TradeDirection::Sell),
+            (false, true) => Some(TradeDirection::Buy),
+            _ => None,
+        };
     }
-
-    // 经验规则：金额缺失或为负通常对应买入侧现金流出。
-    Some(
-        if amount.map(|value| value.is_sign_negative()).unwrap_or(true) {
+    amount.filter(|v| !v.is_zero()).map(|v| {
+        if v.is_sign_negative() {
             TradeDirection::Buy
         } else {
             TradeDirection::Sell
-        },
-    )
+        }
+    })
 }
 
-/// 判断是否属于 ETF 份额分拆交易。
-pub(super) fn is_split_trade(transaction_type: Option<&str>) -> bool {
-    transaction_type
-        .map(|value| value.contains("分拆"))
-        .unwrap_or(false)
-}
 ///
 /// 通过常见逆回购代码和交易类型关键词双重识别。
 pub(super) fn is_repo_trade(symbol: &str, transaction_type: Option<&str>) -> bool {
-    if symbol == "204001" || symbol == "131810" {
-        return true;
-    }
-
-    transaction_type
-        .map(|value| {
+    matches!(symbol, "204001" | "131810")
+        || transaction_type.is_some_and(|value| {
             value.contains("逆回购") || value.contains("融券回购") || value.contains("融券购回")
         })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

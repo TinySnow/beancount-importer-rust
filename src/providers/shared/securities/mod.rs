@@ -12,21 +12,12 @@ mod context;
 mod income;
 mod logic;
 mod normalize;
-mod posting;
 mod trade;
 mod transfer;
 mod transform;
 
+pub(crate) use logic::broker_cash;
 pub(crate) use transform::transform_security_record;
-
-/// 证券转换共享参数。
-///
-/// 每个证券类 Provider 在调用共享转换入口时提供该配置。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SecurityTransformOptions {
-    /// 当原始记录缺少交易对手时使用的默认 payee。
-    pub(crate) default_payee: &'static str,
-}
 
 /// 逆回购统一按每份 100 CNY 面值建模。
 pub(super) const REPO_FACE_VALUE: i64 = 100;

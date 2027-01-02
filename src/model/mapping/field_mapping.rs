@@ -41,6 +41,7 @@ use crate::model::mapping::field_spec::FieldSpec;
 /// 所有标准字段均为可选项，便于按数据源逐步配置。
 /// 未声明的字段在读取时会保持 `None`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldMapping {
     /// Amount columns are an exclusive pair, in the same currency.
     pub income_amount: Option<FieldSpec>,
@@ -74,6 +75,18 @@ pub struct FieldMapping {
     pub fee: Option<FieldSpec>,
     /// 税费字段映射。
     pub tax: Option<FieldSpec>,
+
+    /// Securities only. The old quantity remains in quantity.
+    #[serde(alias = "splitNewQuantity")]
+    pub split_new_quantity: Option<FieldSpec>,
+    #[serde(alias = "splitTotalCost")]
+    pub split_total_cost: Option<FieldSpec>,
+    #[serde(
+        alias = "commissionDate",
+        alias = "entrust_date",
+        alias = "entrustDate"
+    )]
+    pub commission_date: Option<FieldSpec>,
 
     /// 额外元数据映射，推荐写法为 `extra_key -> csv_column`。
     ///
@@ -132,26 +145,37 @@ impl FieldMapping {
     /// assert!(mapping.get_standard_mapping("unknown").is_none());
     /// ```
     pub fn get_standard_mapping(&self, field_name: &str) -> Option<&FieldSpec> {
-        // 显式匹配而非动态查找，保持标准字段集合稳定且可审计。
-        match field_name {
-            "date" => self.date.as_ref(),
-            "amount" => self.amount.as_ref(),
-            "income_amount" => self.income_amount.as_ref(),
-            "expense_amount" => self.expense_amount.as_ref(),
-            "currency" => self.currency.as_ref(),
-            "payee" => self.payee.as_ref(),
-            "narration" => self.narration.as_ref(),
-            "transaction_type" => self.transaction_type.as_ref(),
-            "status" => self.status.as_ref(),
-            "reference" => self.reference.as_ref(),
-            "symbol" => self.symbol.as_ref(),
-            "security_name" => self.security_name.as_ref(),
-            "quantity" => self.quantity.as_ref(),
-            "unit_price" => self.unit_price.as_ref(),
-            "fee" => self.fee.as_ref(),
-            "tax" => self.tax.as_ref(),
-            _ => None,
-        }
+        self.specs()
+            .find_map(|(name, spec)| (name == field_name).then_some(spec))
+    }
+
+    /// 返回用于映射校验与表头打分的标准字段集合。
+    ///
+    /// 该函数返回固定顺序迭代器，避免迭代 `HashMap` 带来的顺序不确定性。
+    pub(crate) fn specs(&self) -> impl Iterator<Item = (&'static str, &FieldSpec)> {
+        [
+            ("date", self.date.as_ref()),
+            ("amount", self.amount.as_ref()),
+            ("income_amount", self.income_amount.as_ref()),
+            ("expense_amount", self.expense_amount.as_ref()),
+            ("currency", self.currency.as_ref()),
+            ("payee", self.payee.as_ref()),
+            ("narration", self.narration.as_ref()),
+            ("transaction_type", self.transaction_type.as_ref()),
+            ("status", self.status.as_ref()),
+            ("reference", self.reference.as_ref()),
+            ("symbol", self.symbol.as_ref()),
+            ("security_name", self.security_name.as_ref()),
+            ("quantity", self.quantity.as_ref()),
+            ("unit_price", self.unit_price.as_ref()),
+            ("fee", self.fee.as_ref()),
+            ("tax", self.tax.as_ref()),
+            ("split_new_quantity", self.split_new_quantity.as_ref()),
+            ("split_total_cost", self.split_total_cost.as_ref()),
+            ("commission_date", self.commission_date.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|s| (k, s)))
     }
 }
 

@@ -50,194 +50,93 @@ use crate::{model::transaction::Transaction, utils::currency_kind::is_fiat_curre
 
 use super::{BeancountWriter, OpenAccountInfo};
 
-impl BeancountWriter {
-    /// 写出 `open` 指令。
-    ///
-    /// - 仅出现法币金额的账户会附带币种列表；
-    /// - 出现证券/商品持仓的账户仅写账户名（可附 booking method）。
-    ///
-    /// # 参数
-    /// - `transactions`：参与汇总的交易列表；
-    /// - `writer`：目标写出流。
-    ///
-    /// # 返回值
-    /// - `Ok(())`：写出成功或无需写出；
-    /// - `Err(std::io::Error)`：底层写入失败。
-    pub(super) fn write_open_directives(
-        &self,
-        transactions: &[Transaction],
-        writer: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        let Some(open_date) = self.resolve_open_date(transactions) else {
-            return Ok(());
-        };
+#[derive(Default)]
+pub(super) struct Directives {
+    earliest: Option<NaiveDate>,
+    accounts: BTreeMap<String, OpenAccountInfo>,
+    symbols: BTreeSet<String>,
+}
 
-        let accounts = self.collect_open_accounts(transactions);
-        if accounts.is_empty() {
-            return Ok(());
-        }
-
-        let booking_method = self.normalized_booking_method();
-
-        for (account, info) in accounts {
-            if info.has_non_fiat {
-                // 非法币持仓账户不附法币列表，必要时附 booking method。
-                if let Some(method) = booking_method.as_deref() {
-                    writeln!(
-                        writer,
-                        "{} open {} \"{}\"",
-                        open_date.format("%Y-%m-%d"),
-                        account,
-                        method
-                    )?;
+impl Directives {
+    /// One pass over postings. Account and commodity order must be stable.
+    pub(super) fn collect(&mut self, writer: &BeancountWriter, tx: &Transaction) {
+        self.earliest = Some(self.earliest.map_or(tx.date, |date| date.min(tx.date)));
+        for posting in &tx.postings {
+            let account = writer.config.emit_open_directives.then(|| {
+                self.accounts
+                    .entry(writer.config.render_account(&posting.account).into_owned())
+                    .or_default()
+            });
+            let Some(amount) = &posting.amount else {
+                continue;
+            };
+            let priced = posting.cost.is_some() || posting.price.is_some();
+            if account.is_none() && !priced {
+                continue;
+            }
+            let fiat = is_fiat_currency(&amount.currency);
+            if let Some(info) = account {
+                if fiat {
+                    if !info.fiat_currencies.contains(&amount.currency) {
+                        info.fiat_currencies.insert(amount.currency.clone());
+                    }
                 } else {
-                    writeln!(writer, "{} open {}", open_date.format("%Y-%m-%d"), account)?;
+                    info.has_non_fiat = true;
                 }
-            } else if info.fiat_currencies.is_empty() {
-                // 账户仅出现了空金额过账时，保留纯账户声明。
-                writeln!(writer, "{} open {}", open_date.format("%Y-%m-%d"), account)?;
-            } else {
-                // 法币列表按 BTreeSet 的自然序稳定输出，避免回归抖动。
-                let currencies = info
-                    .fiat_currencies
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(
-                    writer,
-                    "{} open {} {}",
-                    open_date.format("%Y-%m-%d"),
-                    account,
-                    currencies
-                )?;
+            }
+            if !fiat && priced && !self.symbols.contains(&amount.currency) {
+                self.symbols.insert(amount.currency.clone());
             }
         }
-        writeln!(writer)?;
-
-        Ok(())
     }
 
-    /// 解析 `open` 指令日期。
-    ///
-    /// 优先使用配置中的 `open_date`，否则取最早交易日期。
-    /// 若配置值格式非法（非 `%Y-%m-%d`），自动回退到最早交易日期。
-    fn resolve_open_date(&self, transactions: &[Transaction]) -> Option<NaiveDate> {
-        if let Some(raw) = self.config.open_date.as_deref()
-            && let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
-        {
-            return Some(date);
-        }
-
-        transactions.iter().map(|tx| tx.date).min()
-    }
-
-    /// 收集需要输出 `open` 的账户及其币种信息。
-    ///
-    /// 账户名会先应用 `render_account`（例如前缀补全）再参与聚合。
-    /// 返回 `BTreeMap` 以确保最终写出顺序稳定。
-    fn collect_open_accounts(
-        &self,
-        transactions: &[Transaction],
-    ) -> BTreeMap<String, OpenAccountInfo> {
-        let mut accounts: BTreeMap<String, OpenAccountInfo> = BTreeMap::new();
-
-        for tx in transactions {
-            for posting in &tx.postings {
-                let account = self.render_account(&posting.account);
-                let entry = accounts.entry(account).or_default();
-
-                if let Some(amount) = &posting.amount {
-                    if is_fiat_currency(&amount.currency) {
-                        entry.fiat_currencies.insert(amount.currency.clone());
-                    } else {
-                        entry.has_non_fiat = true;
+    pub(super) fn write(
+        self,
+        writer: &BeancountWriter,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let Self {
+            earliest,
+            accounts,
+            symbols,
+        } = self;
+        let Some(date) = writer
+            .config
+            .open_date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .or(earliest)
+        else {
+            return Ok(());
+        };
+        if !accounts.is_empty() {
+            let booking = writer
+                .config
+                .booking_method
+                .as_deref()
+                .map(str::to_ascii_uppercase);
+            for (account, info) in accounts {
+                write!(out, "{date} open {account}")?;
+                if info.has_non_fiat {
+                    if let Some(method) = &booking {
+                        write!(out, " \"{method}\"")?;
+                    }
+                } else {
+                    for (i, currency) in info.fiat_currencies.into_iter().enumerate() {
+                        let sep = if i == 0 { " " } else { ", " };
+                        write!(out, "{sep}{currency}")?;
                     }
                 }
+                writeln!(out)?;
             }
+            writeln!(out)?;
         }
-
-        accounts
-    }
-
-    /// 写出 `commodity` 指令。
-    ///
-    /// 仅对“带 `cost` 或 `price` 的非法币 `amount.currency`”写出声明。
-    ///
-    /// # 参数
-    /// - `transactions`：参与汇总的交易列表；
-    /// - `writer`：目标写出流。
-    ///
-    /// # 返回值
-    /// - `Ok(())`：写出成功或无需写出；
-    /// - `Err(std::io::Error)`：底层写入失败。
-    pub(super) fn write_commodity_directives(
-        &self,
-        transactions: &[Transaction],
-        writer: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        let symbols = self.collect_commodity_symbols(transactions);
-        let Some(commodity_date) = self.resolve_open_date(transactions) else {
-            return Ok(());
-        };
-
-        if symbols.is_empty() {
-            return Ok(());
+        if !symbols.is_empty() {
+            for symbol in symbols {
+                writeln!(out, "{date} commodity {symbol}")?;
+            }
+            writeln!(out)?;
         }
-
-        for symbol in symbols {
-            // 指令使用小写并附带日期，确保语法有效。
-            writeln!(
-                writer,
-                "{} commodity {}",
-                commodity_date.format("%Y-%m-%d"),
-                symbol
-            )?;
-        }
-        writeln!(writer)?;
-
         Ok(())
-    }
-
-    /// 规范化 `booking_method`，仅接受 Beancount 支持值。
-    ///
-    /// 支持值：`STRICT`、`FIFO`、`LIFO`、`AVERAGE`、`NONE`。
-    /// 输入会先去首尾空格并转为大写；非法值返回 `None`。
-    fn normalized_booking_method(&self) -> Option<String> {
-        let raw = self.config.booking_method.as_deref()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-
-        let normalized = raw.to_ascii_uppercase();
-        let supported = ["STRICT", "FIFO", "LIFO", "AVERAGE", "NONE"];
-        if supported.contains(&normalized.as_str()) {
-            Some(normalized)
-        } else {
-            None
-        }
-    }
-
-    /// 收集交易中需要声明的商品代码。
-    ///
-    /// 满足以下条件才会被收集：
-    /// - 过账有 `amount`；
-    /// - 同时存在 `cost` 或 `price`；
-    /// - `amount.currency` 不是法币代码。
-    fn collect_commodity_symbols(&self, transactions: &[Transaction]) -> BTreeSet<String> {
-        let mut symbols = BTreeSet::new();
-
-        for tx in transactions {
-            for posting in &tx.postings {
-                if let Some(amount) = &posting.amount
-                    && (posting.cost.is_some() || posting.price.is_some())
-                    && !is_fiat_currency(&amount.currency)
-                {
-                    symbols.insert(amount.currency.clone());
-                }
-            }
-        }
-
-        symbols
     }
 }

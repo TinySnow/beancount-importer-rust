@@ -1,0 +1,11 @@
+date: 交易日期
+date_formats: ["%Y%m%d"]
+currency: 币别
+amount: 交易金额
+payee: 对方账号与户名
+narration: 摘要
+extra_fields:
+  txType: 摘要
+  balance: 账户余额
+  item: 交易地点/附言
+  peer: 对方账号与户名

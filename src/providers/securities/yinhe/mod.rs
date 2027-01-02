@@ -36,23 +36,13 @@ use crate::{
     error::{ImporterError, ImporterResult},
     interface::provider::Provider,
     model::{
-        account::{amount::Amount, posting::Posting},
-        config::provider::ProviderConfig,
-        data::raw_record::RawRecord,
-        rule::rule_engine::RuleEngine,
-        transaction::Transaction,
+        config::provider::ProviderConfig, data::raw_record::RawRecord,
+        rule::rule_engine::RuleEngine, transaction::Transaction,
     },
-    providers::shared::{
-        SecurityTransformOptions, append_extra_metadata, append_order_id, apply_match_result,
-        transform_security_record,
-    },
-    utils::currency::normalize_cash_currency,
+    providers::shared::{cash_transaction, enrich, transform_security_record},
 };
 
-/// 银河证券共享转换参数。
-const YINHE_OPTIONS: SecurityTransformOptions = SecurityTransformOptions {
-    default_payee: "Galaxy",
-};
+const DEFAULT_PAYEE: &str = "Galaxy";
 
 /// 银河“利息归本”交易类型关键字。
 const YINHE_INTEREST_ROLLOVER_KEYWORD: &str = "利息归本";
@@ -63,98 +53,25 @@ const YINHE_REPO_MATURE_SETTLEMENT_KEYWORD: &str = "债券质押回购融券到�
 /// 共享转换层可识别的逆回购卖出类型。
 const NORMALIZED_REPO_SELL_TYPE: &str = "融券购回";
 
-/// 判断 `record.symbol` 是否存在且非空白。
-fn has_non_empty_symbol(record: &RawRecord) -> bool {
-    record
-        .symbol
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some()
-}
-
-/// 识别银河“利息归本”且未携带证券代码的记录。
-/// 这类记录按现金利息流转处理，而不是证券交易。
+/// 证券代码为空时，“利息归本”按现金利息处理。
 fn is_interest_rollover_without_symbol(record: &RawRecord) -> bool {
-    let is_interest_rollover = record
+    record
         .transaction_type
         .as_deref()
-        .map(|value| value.contains(YINHE_INTEREST_ROLLOVER_KEYWORD))
-        .unwrap_or(false);
-
-    is_interest_rollover && !has_non_empty_symbol(record)
+        .is_some_and(|s| s.contains(YINHE_INTEREST_ROLLOVER_KEYWORD))
+        && record.symbol.as_deref().is_none_or(|s| s.trim().is_empty())
 }
 
 /// 将银河特有交易类型归一化到共享语义值。
 fn normalize_yinhe_record(mut record: RawRecord) -> RawRecord {
-    if record
-        .transaction_type
-        .as_deref()
-        .map(|value| {
-            value.contains(YINHE_REPO_SETTLEMENT_KEYWORD)
-                || value.contains(YINHE_REPO_MATURE_SETTLEMENT_KEYWORD)
-        })
-        .unwrap_or(false)
-    {
+    if record.transaction_type.as_deref().is_some_and(|value| {
+        value.contains(YINHE_REPO_SETTLEMENT_KEYWORD)
+            || value.contains(YINHE_REPO_MATURE_SETTLEMENT_KEYWORD)
+    }) {
         record.transaction_type = Some(NORMALIZED_REPO_SELL_TYPE.to_string());
     }
 
     record
-}
-
-/// 未显式配置现金账户时，从 `default_asset_account` 推导券商现金账户。
-///
-/// 兼容两类账户命名：
-/// - `...:Securities` -> `...:Cash`
-/// - `...:证券资产` -> `...:人民币资产`
-fn derive_cash_account_for_yinhe(default_asset_account: Option<&str>) -> String {
-    if let Some(account) = default_asset_account.map(str::trim) {
-        if account.ends_with(":Cash") || account.ends_with(":人民币资产") {
-            return account.to_string();
-        }
-        if let Some(prefix) = account.strip_suffix(":Securities") {
-            return format!("{}:Cash", prefix);
-        }
-        if let Some(prefix) = account.strip_suffix(":证券资产") {
-            return format!("{}:人民币资产", prefix);
-        }
-    }
-
-    "Assets:Broker:Cash".to_string()
-}
-
-/// 解析券商现金账户：优先使用 `securities_accounts.cash_account`。
-///
-/// 若配置缺失则回退到 [`derive_cash_account_for_yinhe`] 结果。
-fn resolve_broker_cash_account(config: &ProviderConfig) -> String {
-    config
-        .securities_cash_account()
-        .map(str::to_string)
-        .unwrap_or_else(|| derive_cash_account_for_yinhe(config.default_asset_account.as_deref()))
-}
-
-/// 解析“利息归本”为正金额时使用的收益账户。
-///
-/// 优先级：`securities_repo_interest_account` -> `default_income_account` -> 默认常量。
-fn resolve_interest_account(config: &ProviderConfig) -> String {
-    config
-        .securities_repo_interest_account()
-        .map(str::to_string)
-        .or(config.default_income_account.clone())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "Income:Investing:Interest".to_string())
-}
-
-/// 解析“利息归本”为负金额时使用的费用账户。
-///
-/// 优先级：`securities_fee_account` -> `default_expense_account` -> 默认常量。
-fn resolve_fee_account(config: &ProviderConfig) -> String {
-    config
-        .securities_fee_account()
-        .map(str::to_string)
-        .or(config.default_expense_account.clone())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "Expenses:Investing:Fees".to_string())
 }
 
 /// 为银河“利息归本（无证券代码）”记录构建交易。
@@ -167,8 +84,7 @@ fn resolve_fee_account(config: &ProviderConfig) -> String {
 /// # Errors
 /// 当记录缺失 `date` 或 `amount` 时返回 `ImporterError::Conversion`。
 fn build_yinhe_interest_rollover_transaction(
-    provider_name: &str,
-    display_name: &str,
+    provider: &YinheProvider,
     mut record: RawRecord,
     rule_engine: &RuleEngine,
     config: &ProviderConfig,
@@ -186,72 +102,42 @@ fn build_yinhe_interest_rollover_transaction(
         ImporterError::Conversion("Missing amount for interest rollover".to_string())
     })?;
 
-    let currency = normalize_cash_currency(
-        record
-            .currency
+    let currency = config.cash_currency(record.currency.as_deref());
+    let broker_cash_account = crate::providers::shared::securities::broker_cash(config);
+    // 先按金额确定默认借贷，再分别应用规则的账户覆盖。
+    let (debit, credit) = if amount.is_sign_positive() {
+        let income = match_result
+            .repo_interest_account
             .as_deref()
-            .or(config.default_currency.as_deref()),
-    );
-    let broker_cash_account = resolve_broker_cash_account(config);
-    let interest_account = resolve_interest_account(config);
-    let fee_account = resolve_fee_account(config);
-
-    // narration 回退顺序：规则覆盖 -> 原始摘要 -> 交易类型文本。
-    let tx_type_text = record
-        .transaction_type
-        .clone()
-        .unwrap_or_else(|| YINHE_INTEREST_ROLLOVER_KEYWORD.to_string());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| config.securities_repo_interest_account())
+            .or(config.default_income_account.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Income:Investing:Interest");
+        (broker_cash_account.as_str(), income)
+    } else {
+        let fee = config
+            .securities_fee_account()
+            .or(config.default_expense_account.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Expenses:Investing:Fees");
+        (fee, broker_cash_account.as_str())
+    };
     let narration = match_result
         .narration
         .clone()
-        .or(record.narration.clone())
-        .unwrap_or(tx_type_text);
-
-    let amount_abs = amount.abs();
-    // 明确正负方向，让同一逻辑同时覆盖收益与冲减场景：
-    // - 正数：借券商现金，贷利息收入；
-    // - 负数：借费用（或冲减），贷券商现金。
-    let (debit_account, credit_account) = if amount.is_sign_positive() {
-        (
-            match_result
-                .debit_account
-                .clone()
-                .unwrap_or_else(|| broker_cash_account.clone()),
-            match_result
-                .credit_account
-                .clone()
-                .unwrap_or(interest_account),
-        )
-    } else {
-        (
-            match_result.debit_account.clone().unwrap_or(fee_account),
-            match_result
-                .credit_account
-                .clone()
-                .unwrap_or_else(|| broker_cash_account.clone()),
-        )
-    };
-
-    let mut tx = Transaction::new(date, narration)
-        .with_posting(
-            Posting::new(debit_account).with_amount(Amount::new(amount_abs, currency.clone())),
-        )
-        .with_posting(Posting::new(credit_account).with_amount(Amount::new(-amount_abs, currency)));
-
-    // 对齐共享转换产物，统一补充订单号、扩展元数据与规则引擎动作结果。
-    tx = append_order_id(tx, provider_name, record.reference.take());
-    tx = append_extra_metadata(tx, provider_name, record.extra);
-    tx = apply_match_result(
-        tx,
-        provider_name,
-        &match_result,
-        record
-            .payee
-            .or_else(|| Some(YINHE_OPTIONS.default_payee.to_string())),
-        display_name,
+        .or(record.narration.take())
+        .or(record.transaction_type.take())
+        .unwrap_or_else(|| YINHE_INTEREST_ROLLOVER_KEYWORD.into());
+    let tx = cash_transaction(
+        date,
+        narration,
+        match_result.debit_account.as_deref().unwrap_or(debit),
+        match_result.credit_account.as_deref().unwrap_or(credit),
+        amount,
+        currency,
     );
-
-    Ok(Some(tx))
+    enrich(tx, provider, &match_result, record, Some(DEFAULT_PAYEE)).map(Some)
 }
 
 /// 银河证券账单 `Provider`。
@@ -286,25 +172,12 @@ impl Provider for YinheProvider {
         config: &ProviderConfig,
     ) -> ImporterResult<Option<Transaction>> {
         if is_interest_rollover_without_symbol(&record) {
-            return build_yinhe_interest_rollover_transaction(
-                self.name(),
-                self.display_name(),
-                record,
-                rule_engine,
-                config,
-            );
+            return build_yinhe_interest_rollover_transaction(self, record, rule_engine, config);
         }
 
         // 常规证券流水在进入共享层前做一次银河术语归一化。
         let record = normalize_yinhe_record(record);
-        transform_security_record(
-            self.name(),
-            self.display_name(),
-            YINHE_OPTIONS,
-            record,
-            rule_engine,
-            config,
-        )
+        transform_security_record(self, DEFAULT_PAYEE, record, rule_engine, config)
     }
 }
 

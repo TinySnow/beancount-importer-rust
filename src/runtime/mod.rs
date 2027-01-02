@@ -28,9 +28,10 @@ mod sorting;
 pub mod writer;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use log::info;
@@ -40,10 +41,8 @@ use self::cli::{Cli, log_level::LogLevel};
 use crate::utils::init::init_logger;
 use crate::{
     error::{ImporterError, ImporterResult},
-    model::rule::rule_engine::RuleEngine,
     runtime::{
         config_loader::load, pipeline::transform_records, provider_registry::ProviderRegistry,
-        writer::beancount_writer::BeancountWriter,
     },
 };
 
@@ -53,6 +52,7 @@ use crate::{
 
 /// 批量导入任务配置（对应 `batch.yml` 顶层结构）。
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchConfig {
     /// 任务列表
     imports: Vec<BatchItem>,
@@ -66,6 +66,7 @@ struct BatchConfig {
 
 /// 批量导入中的单条任务。
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchItem {
     /// 数据提供方标识
     provider: String,
@@ -104,7 +105,7 @@ pub fn run(cli: Cli) -> ImporterResult<()> {
         return batch_import(batch, cli.strict, level);
     }
     init_logger(cli.effective_log_level());
-    single(&cli, None)
+    import(vec![(cli, String::new())], None)
 }
 
 pub fn run_batch(path: &Path) -> ImporterResult<()> {
@@ -135,85 +136,149 @@ fn batch_import(
             path.display()
         )));
     }
-    let mut inputs = HashSet::from([path.canonicalize()?]);
-    let mut outputs = HashSet::new();
     let total = batch.imports.len();
     let mut tasks = Vec::with_capacity(total);
     for (index, item) in batch.imports.into_iter().enumerate() {
-        if ProviderRegistry::global().get(&item.provider).is_none() {
-            return Err(ImporterError::Config(format!(
-                "batch={} task={} unknown provider '{}'",
-                path.display(),
-                index + 1,
-                item.provider
-            )));
-        }
-        if let Some(ref file) = item.config
-            && !resolve(file.clone()).is_file()
+        let context = format!("batch={} task={}/{}", path.display(), index + 1, total);
+        let config = item.config.map(resolve);
+        if let Some(file) = &config
+            && !file.is_file()
         {
             return Err(ImporterError::Config(format!(
-                "batch={} task={} missing config {}",
-                path.display(),
-                index + 1,
+                "stage=config {context} missing config {}",
                 file.display()
             )));
         }
-        let source = resolve(item.source);
-        inputs.insert(source.canonicalize().map_err(|err| {
-            ImporterError::Io(err)
-                .with_context(format!("stage=preflight source={}", source.display()))
-        })?);
-        let output = item.output.map(resolve);
+        tasks.push((
+            Cli {
+                provider: Some(item.provider),
+                source: Some(resolve(item.source)),
+                config: config.unwrap_or_else(|| dir.join("config.yml")),
+                global_config: item.global_config.map(resolve),
+                mapping: item.mapping_file.map(resolve),
+                output: item.output.map(resolve),
+                strict: force_strict || item.strict.unwrap_or(batch.strict),
+                log_level,
+                quiet: false,
+                verbose: false,
+                batch: None,
+            },
+            context,
+        ));
+    }
+    import(tasks, Some(path))
+}
+
+// Both modes build the full set of actual inputs before opening any destination.
+fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()> {
+    let registry = ProviderRegistry::global();
+    let mut inputs = HashSet::new();
+    if let Some(path) = batch {
+        inputs.insert(path.canonicalize()?);
+    }
+    let mut outputs = std::collections::BTreeMap::new();
+    let mut ready = Vec::with_capacity(tasks.len());
+    // Identical options in one batch share immutable, preflighted inputs.
+    // Each task still reads its own source and builds its own FIFO and ledger.
+    let mut plans = HashMap::new();
+    for (cli, task) in &tasks {
+        let name = cli
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ImporterError::Config("missing --provider".into()))?;
+        let source = cli
+            .source
+            .as_deref()
+            .filter(|s| !s.as_os_str().is_empty())
+            .ok_or_else(|| ImporterError::Config(format!("{task} missing --source")))?;
+        let context = format!("{task} provider={name} source={}", source.display())
+            .trim_start()
+            .to_owned();
+        let provider = registry.get(name).ok_or_else(|| {
+            ImporterError::Config(format!(
+                "stage=preflight {context} unknown provider, available: {}",
+                registry.list_providers().join(", ")
+            ))
+        })?;
+        if !source.is_file() {
+            return Err(ImporterError::Config(format!(
+                "stage=preflight {context} expected a readable input file"
+            )));
+        }
+        if batch.is_none() && cli.config != Path::new("config.yml") && !cli.config.is_file() {
+            return Err(ImporterError::Config(format!(
+                "stage=config {context} missing --config {}",
+                cli.config.display()
+            )));
+        }
+        inputs.insert(source.canonicalize()?);
+        let key = (
+            name,
+            cli.config.as_os_str(),
+            cli.global_config.as_deref().map(Path::as_os_str),
+            cli.mapping.as_deref().map(Path::as_os_str),
+            cli.strict,
+        );
+        let loaded = match plans.entry(key) {
+            Entry::Occupied(plan) => Rc::clone(plan.get()),
+            Entry::Vacant(slot) => {
+                let plan =
+                    load(cli).map_err(|e| e.with_context(format!("stage=config {context}")))?;
+                for file in plan.files.iter().flatten() {
+                    inputs.insert(file.canonicalize()?);
+                }
+                inputs.extend(plan.seeds.iter().cloned());
+                Rc::clone(slot.insert(Rc::new(plan)))
+            }
+        };
+        let output = cli
+            .output
+            .as_deref()
+            .map(output_path)
+            .transpose()
+            .map_err(|e| e.with_context(format!("stage=preflight {context}")))?;
         if let Some(ref dest) = output
-            && !outputs.insert(output_path(dest)?)
+            && outputs.insert(dest.clone(), context.clone()).is_some()
         {
             return Err(ImporterError::Config(format!(
-                "duplicate batch output {}",
+                "stage=preflight {context} duplicate batch output {}",
                 dest.display()
             )));
         }
-        let config = item
-            .config
-            .map(resolve)
-            .unwrap_or_else(|| dir.join("config.yml"));
-        let global_config = item.global_config.map(resolve);
-        let mapping = item.mapping_file.map(resolve);
-        for file in [Some(&config), global_config.as_ref(), mapping.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if file.exists() {
-                inputs.insert(file.canonicalize()?);
-            }
+        ready.push((provider, source, output, loaded, context));
+    }
+    for (dest, context) in outputs {
+        if inputs.contains(&dest) {
+            return Err(ImporterError::Config(format!(
+                "stage=preflight {context} output={} overlaps input",
+                dest.display()
+            )));
         }
-        let context = format!("batch={} task={}/{}", path.display(), index + 1, total);
-        let task = Cli {
-            provider: Some(item.provider),
-            source: Some(source),
-            config,
-            global_config,
-            mapping,
-            output,
-            strict: force_strict || item.strict.unwrap_or(batch.strict),
-            log_level,
-            quiet: false,
-            verbose: false,
-            batch: None,
+    }
+    for (provider, source, output, loaded, context) in ready {
+        let process = |out: &mut dyn io::Write| -> ImporterResult<()> {
+            info!("stage=read {context} strict={}", loaded.reader.strict_mode);
+            let transactions = transform_records(provider.as_ref(), &loaded, |emit| {
+                loaded
+                    .reader
+                    .visit(source, Some(&loaded.mapping), emit)
+                    .map_err(|e| e.with_context("stage=read"))
+            })?;
+            let count = transactions.count;
+            transactions
+                .write(out)
+                .map_err(|e| ImporterError::Io(e).with_context("stage=write"))?;
+            info!("stage=render {context} transactions={count}");
+            Ok(())
         };
-        // Preflight all YAML before any output is opened. Keep the validated
-        // config so a later task cannot accidentally reread a changed file.
-        let loaded =
-            load(&task).map_err(|error| error.with_context(format!("stage=config {context}")))?;
-        tasks.push((task, loaded, context));
-    }
-    if let Some(path) = outputs.intersection(&inputs).next() {
-        return Err(ImporterError::Config(format!(
-            "batch output overlaps input {}",
-            path.display()
-        )));
-    }
-    for (task, loaded, context) in tasks {
-        single(&task, Some(loaded)).map_err(|e| e.with_context(context))?;
+        if let Some(dest) = output {
+            write_atomic(&dest, process)
+                .map_err(|e| e.with_context(format!("{context} output={}", dest.display())))?;
+            info!("stage=commit {context} output={} status=ok", dest.display());
+        } else {
+            process(&mut io::stdout().lock()).map_err(|e| e.with_context(context))?;
+        }
     }
     Ok(())
 }
@@ -225,9 +290,16 @@ fn output_path(path: &Path) -> ImporterResult<PathBuf> {
             path.display()
         ))
     })?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.is_file()
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("importing"))
     {
+        return Err(ImporterError::Config(format!(
+            "output={} reserved staging extension .importing",
+            path.display()
+        )));
+    }
+    if path.try_exists()? && !fs::symlink_metadata(path)?.is_file() || path.is_symlink() {
         return Err(ImporterError::Config(format!(
             "output={} must be a regular file, not a symlink or directory",
             path.display()
@@ -243,91 +315,6 @@ fn output_path(path: &Path) -> ImporterResult<PathBuf> {
             ImporterError::Io(e).with_context(format!("output directory {}", parent.display()))
         })?
         .join(name))
-}
-
-fn single(cli: &Cli, prepared: Option<config_loader::LoadedConfig>) -> ImporterResult<()> {
-    let name = cli
-        .provider
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ImporterError::Config("missing --provider".into()))?;
-    let source = cli
-        .source
-        .as_deref()
-        .filter(|s| !s.as_os_str().is_empty())
-        .ok_or_else(|| ImporterError::Config("missing --source".into()))?;
-    let context = format!("provider={name} source={}", source.display());
-    let registry = ProviderRegistry::global();
-    let provider = registry.get(name).ok_or_else(|| {
-        ImporterError::ProviderNotFound(format!(
-            "{name}, available: {}",
-            registry.list_providers().join(", ")
-        ))
-    })?;
-    if !source.is_file() {
-        return Err(ImporterError::Config(format!(
-            "stage=preflight {context} expected a readable input file"
-        )));
-    }
-    if cli.config.file_name() != Some(std::ffi::OsStr::new("config.yml")) && !cli.config.is_file() {
-        return Err(ImporterError::Config(format!(
-            "{context} missing --config {}",
-            cli.config.display()
-        )));
-    }
-    let loaded = match prepared {
-        Some(config) => config,
-        None => load(cli).map_err(|e| e.with_context(format!("stage=config {context}")))?,
-    };
-    let output = cli.output.as_deref().map(output_path).transpose()?;
-    if let Some(ref dest) = output {
-        for input in [
-            Some(source),
-            Some(&cli.config),
-            cli.mapping.as_deref(),
-            cli.global_config.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(loaded.provider.inventory_seed_files.iter().map(Path::new))
-        {
-            if input.is_file() && input.canonicalize()? == *dest {
-                return Err(ImporterError::Config(format!(
-                    "{context} output={} overlaps input",
-                    dest.display()
-                )));
-            }
-        }
-    }
-    let process = |out: &mut dyn io::Write| -> ImporterResult<()> {
-        info!("stage=read {context} strict={}", cli.strict);
-        let records = provider
-            .parse(source, &loaded.mapping, &loaded.provider, cli.strict)
-            .map_err(|e| e.with_context("stage=read"))?;
-        let count = records.len();
-        let engine = RuleEngine::new(&loaded.provider.rules, &loaded.global);
-        let transactions = transform_records(
-            provider.as_ref(),
-            records,
-            &engine,
-            &loaded.provider,
-            cli.strict,
-            loaded.output.booking_method.as_deref(),
-        )?;
-        BeancountWriter::new(loaded.output)
-            .write(&transactions, out)
-            .map_err(|e| ImporterError::Io(e).with_context("stage=write"))?;
-        info!(
-            "stage=render {context} rows={count} transactions={}",
-            transactions.len()
-        );
-        Ok(())
-    };
-    match output {
-        Some(dest) => write_atomic(&dest, process)
-            .map_err(|e| e.with_context(format!("{context} output={}", dest.display()))),
-        None => process(&mut io::stdout().lock()).map_err(|e| e.with_context(context)),
-    }
 }
 
 /// Exclusive creation also rejects concurrent writers. A failed run can only

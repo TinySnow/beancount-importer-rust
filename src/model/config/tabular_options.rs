@@ -19,21 +19,18 @@ use serde::{Deserialize, Serialize};
 
 /// 表格解析选项（CSV/电子表格共用）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TabularOptions {
     /// 分隔符（默认为逗号）
-    #[serde(default = "default_delimiter")]
     pub delimiter: char,
 
     /// 引号字符
-    #[serde(default = "default_quote")]
     pub quote: char,
 
     /// 是否允许不等长记录
-    #[serde(default)]
     pub flexible: bool,
 
     /// 文件编码（默认 UTF-8）
-    #[serde(default = "default_encoding")]
     pub encoding: String,
 
     /// 注释前缀
@@ -53,17 +50,30 @@ impl Default for TabularOptions {
     }
 }
 
-/// `delimiter` 字段默认值工厂函数。
-fn default_delimiter() -> char {
-    ','
-}
+impl TabularOptions {
+    /// Validate before opening any file, for both the CLI and library.
+    pub fn validate(&self) -> crate::error::ImporterResult<()> {
+        use crate::error::ImporterError;
+        let encoding = self.encoding.trim();
+        if !encoding.eq_ignore_ascii_case("auto")
+            && encoding_rs::Encoding::for_label(encoding.as_bytes()).is_none()
+        {
+            return Err(ImporterError::Config(format!(
+                "unknown tabular_options.encoding '{encoding}'"
+            )));
+        }
+        if matches!(self.delimiter, '\r' | '\n' | '\0')
+            || matches!(self.quote, '\r' | '\n' | '\0')
+            || !self.delimiter.is_ascii()
+            || !self.quote.is_ascii()
+            || self.delimiter == self.quote
+            || self.comment.is_some_and(|ch| {
+                !ch.is_ascii() || [self.delimiter, self.quote, '\r', '\n', '\0'].contains(&ch)
+            })
+        {
+            return Err(ImporterError::Config("tabular_options delimiter, quote and comment must be distinct ASCII characters, excluding newline and NUL".into()));
+        }
 
-/// `quote` 字段默认值工厂函数。
-fn default_quote() -> char {
-    '"'
-}
-
-/// `encoding` 字段默认值工厂函数。
-fn default_encoding() -> String {
-    "UTF-8".to_string()
+        Ok(())
+    }
 }

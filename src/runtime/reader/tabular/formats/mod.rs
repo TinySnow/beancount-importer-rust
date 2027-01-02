@@ -4,7 +4,7 @@
 //! - [`csv`]：CSV 读取与基础规范化。
 //! - [`spreadsheet`]：XLS/XLSX 读取与表头识别。
 //!
-//! 两者最终都输出统一的内部表格结构，供映射层复用。
+//! 两者逐行调用相同的映射流程。
 
 pub(super) mod csv;
 pub(super) mod spreadsheet;
