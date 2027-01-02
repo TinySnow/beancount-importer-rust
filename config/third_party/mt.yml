@@ -1,5 +1,8 @@
+# 对应 mapping/third_party/mt.yml。表头改名时先检查列映射，账户和分类规则在这里调整。
+# 收支方向和业务分类可分别使用。写分类规则时先确认方向，避免把同商户的退款也记作支出。
 name: "美团"
 
+# 普通支出借费用、贷资产，收入借资产、贷收入。规则只改一侧时，另一侧仍采用默认账户。
 default:
   asset_account: "Assets:Wallet:Meituan:Balance"
   expense_account: "Expenses:Unknown"
@@ -8,14 +11,18 @@ default:
 
 tabular_options:
   delimiter: ","
+  # 先允许列宽不同的文本行进入映射层，方便识别尾部说明。严格模式仍会检查不合要求的数据行。
   flexible: true
   encoding: "auto"
 
+# 跳过表头前的说明行，表头本身不计入。导出版本变化时，用 info 日志核对实际表头位置。
 skip_header_lines: 19
 has_header_row: true
 
 output:
   date_format: "%Y-%m-%d"
+  # 这是最低显示位数。更精细的份额、金额和费用仍会保留有效数字。
   decimal_places: 2
 
+# 空列表表示没有本地规则，全局规则仍会执行。只修改分类时可先用一条已知流水核对借贷两侧。
 rules: []

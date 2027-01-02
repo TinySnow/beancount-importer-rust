@@ -9,6 +9,10 @@
 //! 1. 供应商显式配置
 //! 2. 全局默认配置
 //!
+//! 处理配置时要区分 YAML 中的 `defaults` 和供转换器使用的 `default_*` 字段。
+//! 合并时会从前者重新填充后者。库调用者若只改运行时字段，再次合并就可能丢失改动。
+//! 规则按作用范围交给引擎，输出选项通过 `output.resolve` 单独处理。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::model::config::{
@@ -180,6 +184,7 @@ impl Default for ProviderConfig {
             defaults: CommonDefaultsConfig::default(),
             securities_accounts: SecuritiesAccountsConfig::default(),
             inventory_seed_files: Vec::new(),
+            // 历史目录里常有账本暂存副本。默认排除 tmp，显式配置空列表才会关闭这一排除。
             inventory_seed_exclude_dirs: vec!["tmp".into()],
             tabular_options: TabularOptions::default(),
             rules: Vec::new(),
@@ -201,7 +206,8 @@ impl ProviderConfig {
 
     /// 合并全局配置（供应商配置优先）。
     ///
-    /// 仅当供应商字段未设置时，才继承 `global` 的默认值。
+    /// 按字段补齐缺少的通用账户和币种。调用前应先展开全局默认分组。
+    /// 表格选项、证券专用账户和本地规则保持当前供应商的设置。
     /// 输出覆盖值独立交由 OutputOverrides::resolve 处理。
     ///
     /// # 参数
@@ -247,6 +253,7 @@ impl ProviderConfig {
             .get_or_insert_with(|| global.default_currency.clone());
     }
 
+    /// 源行给出的币种优先，缺少时才用合并后的默认币种。仅规范化代码，不对金额换汇。
     pub(crate) fn cash_currency(&self, currency: Option<&str>) -> String {
         crate::utils::currency::normalize_cash_currency(
             currency.or(self.default_currency.as_deref()),
@@ -283,6 +290,7 @@ impl ProviderConfig {
 mod tests {
     use super::ProviderConfig;
 
+    /// 券商现金账户从证券专用分组读取。
     #[test]
     fn reads_nested_securities_cash_account() {
         let yaml = r#"
@@ -299,6 +307,7 @@ securities_accounts:
         );
     }
 
+    /// 回购利息有独立账户，不能和资本利得混用。
     #[test]
     fn reads_nested_securities_repo_interest_account() {
         let yaml = r#"
@@ -315,6 +324,7 @@ securities_accounts:
         );
     }
 
+    /// 历史来源是一个列表，允许跨文件重建持仓。
     #[test]
     fn deserializes_inventory_seed_files() {
         let yaml = r#"
@@ -335,6 +345,7 @@ inventory_seed_files:
         );
     }
 
+    /// 显式排除目录应沿用用户选择。
     #[test]
     fn deserializes_inventory_seed_exclude_dirs() {
         let yaml = r#"
@@ -352,6 +363,7 @@ inventory_seed_exclude_dirs:
         );
     }
 
+    /// 未配置时跳过 tmp，防止重复计入暂存副本。
     #[test]
     fn inventory_seed_exclude_dirs_defaults_to_tmp() {
         let yaml = r#"
@@ -364,6 +376,7 @@ name: "银河证券"
         assert_eq!(config.inventory_seed_exclude_dirs, vec!["tmp".to_string()]);
     }
 
+    /// 拒绝移除的旧证券账户键，避免转入错误账户。
     #[test]
     fn rejects_legacy_securities_default_fields() {
         let yaml = r#"
@@ -391,6 +404,7 @@ default_repo_interest_account: "Income:Legacy:Repo"
         );
     }
 
+    /// 旧表格选项别名应暴露为配置问题。
     #[test]
     fn rejects_legacy_tabular_option_aliases() {
         let yaml = r#"
@@ -406,6 +420,7 @@ has_csv_header: false
         assert!(result.is_err(), "legacy tabular aliases should be rejected");
     }
 
+    /// 新表格选项必须实际传递到读取配置中。
     #[test]
     fn deserializes_tabular_option_new_keys() {
         let yaml = r#"
@@ -427,6 +442,7 @@ has_header_row: true
         assert!(config.has_header_row);
     }
 
+    /// 将分组中的默认值写入转换时读取的字段。
     #[test]
     fn normalizes_default_group_fields_when_flat_defaults_missing() {
         let yaml = r#"
@@ -456,6 +472,7 @@ default:
         assert_eq!(config.default_currency.as_deref(), Some("CNY"));
     }
 
+    /// 拒绝旧的平铺默认值，防止看似生效的错配。
     #[test]
     fn rejects_flat_defaults_fields() {
         let yaml = r#"

@@ -5,6 +5,9 @@
 //! - 日期时间文本（`2026-03-06 14:37:15`）
 //! - Excel 序列值（如 `46110.5`）
 //!
+//! 时间统一到秒。纯文本日期和时间按格式取值，Excel 则以天为单位，
+//! 要先把整段时间换算到秒再拆开日期与时间，否则午夜进位可能落在错误的交易日。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::utils::time::{format_excel_datetime_serial, normalize_time_text};
@@ -80,7 +83,7 @@ pub fn normalize_time_text(raw: &str) -> Option<String> {
 /// - `value`：Excel 序列文本。
 ///
 /// # 返回值
-/// 若存在有效小数时间分量，返回对应 [`NaiveTime`](chrono::NaiveTime)。
+/// 若存在有效小数时间分量，返回对应 [`NaiveTime`]。
 ///
 /// # 示例
 /// ```rust
@@ -94,14 +97,15 @@ pub fn normalize_time_text(raw: &str) -> Option<String> {
 /// ```
 pub fn parse_excel_serial_time(value: &str) -> Option<NaiveTime> {
     let serial: f64 = value.parse().ok()?;
+    // 整数序列只说明日期，不能据此推断原表明确记录了零点成交。
     if serial.fract() == 0.0 {
         return None;
     }
     excel_datetime(serial).map(|dt| dt.time())
 }
 
-// Round the entire timestamp once, including any carry into the next date.
-// Bound the input before converting to an integer duration.
+/// 按 1900 日期系统使用的基准日换算。先限制可接受范围，再把整段时长一次舍入到秒。
+/// 例如距午夜不足半秒时，日期和时间必须一起进到下一天。
 fn excel_datetime(serial: f64) -> Option<NaiveDateTime> {
     if !(0.0..2_958_466.0).contains(&serial) {
         return None;
@@ -162,11 +166,13 @@ pub fn format_excel_datetime_serial(serial: f64) -> String {
 mod tests {
     use super::{format_excel_datetime_serial, normalize_time_text, parse_excel_serial_date};
 
+    /// 一天的小数部分换算成时分秒。
     #[test]
     fn normalizes_excel_serial_time_to_hhmmss() {
         assert_eq!(normalize_time_text("46110.5"), Some("12:00:00".to_string()));
     }
 
+    /// 日期时间文本只保留时刻。
     #[test]
     fn normalizes_datetime_text_to_hhmmss() {
         assert_eq!(
@@ -176,6 +182,7 @@ mod tests {
         assert_eq!(normalize_time_text("14:37"), Some("14:37:00".to_string()));
     }
 
+    /// 限制年份，防止普通编号被误读成日期。
     #[test]
     fn parses_excel_serial_date_with_reasonable_year_guard() {
         assert_eq!(
@@ -185,6 +192,7 @@ mod tests {
         assert_eq!(parse_excel_serial_date("100"), None);
     }
 
+    /// 日期、时刻和完整时间分别使用稳定的文本格式。
     #[test]
     fn formats_excel_datetime_serial_stably() {
         assert_eq!(

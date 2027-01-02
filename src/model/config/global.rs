@@ -6,7 +6,8 @@
 //! # 设计约束
 //! - 供应商配置优先于全局配置。
 //! - 全局配置用于填充供应商未显式设置的字段。
-//! - 反序列化缺省时，`default_currency` 默认值为 `CNY`。
+//! - 直接用 Rust 反序列化后应调用 `normalize_default_group`，将分组值同步到运行时字段。
+//!   未指定币种时用 CNY。全局文件内嵌的各供应商也在这一步展开自己的默认分组。
 //!
 //! # 示例
 //! ```rust
@@ -115,6 +116,7 @@ impl GlobalConfig {
         self.default_income_account = self.defaults.income_account.clone();
         self.default_currency = self.defaults.currency().unwrap_or_else(default_currency);
 
+        // 先让内嵌供应商与独立文件走相同的分组展开步骤。等选中具体供应商后再继承全局值。
         for provider in self.providers.values_mut() {
             provider.normalize_default_group();
         }
@@ -125,6 +127,7 @@ impl GlobalConfig {
 mod tests {
     use super::GlobalConfig;
 
+    /// 展开全局默认账户和币种，核对运行时读取的值。
     #[test]
     fn normalizes_default_group_fields_when_flat_defaults_missing() {
         let yaml = r#"
@@ -154,6 +157,7 @@ default:
         assert_eq!(config.default_currency, "USD");
     }
 
+    /// 旧的平铺默认键应报错，避免拼错配置后静默回退。
     #[test]
     fn rejects_flat_defaults_fields() {
         let yaml = r#"

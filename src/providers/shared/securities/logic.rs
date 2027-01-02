@@ -155,6 +155,7 @@ pub(super) fn derive_cash_account(default_asset_account: Option<&str>) -> String
     "Assets:Broker:Cash".to_string()
 }
 
+/// 先用明确配置的券商现金账户，缺失时才尝试替换持仓账户的末级名称。
 pub(crate) fn broker_cash(config: &crate::model::config::provider::ProviderConfig) -> String {
     config
         .securities_cash_account()
@@ -178,6 +179,7 @@ pub(super) fn infer_trade_direction(
     {
         let normalized = raw.to_ascii_lowercase();
 
+        // “回购”与“购回”方向相反。若同一文本同时命中买和卖，返回未知，交给上层拒绝。
         let sell = normalized.contains("sell")
             || raw.contains('卖')
             || raw.contains("赎回")
@@ -192,6 +194,7 @@ pub(super) fn infer_trade_direction(
             _ => None,
         };
     }
+    // 只有没填业务类型才能用现金方向推断。负数是付钱买入，正数是卖出收款，零无法判断。
     amount.filter(|v| !v.is_zero()).map(|v| {
         if v.is_sign_negative() {
             TradeDirection::Buy
@@ -201,8 +204,7 @@ pub(super) fn infer_trade_direction(
     })
 }
 
-///
-/// 通过常见逆回购代码和交易类型关键词双重识别。
+/// 两个常见代码或明确的逆回购关键词命中其一即可。这里比较源代码，尚未加商品前缀。
 pub(super) fn is_repo_trade(symbol: &str, transaction_type: Option<&str>) -> bool {
     matches!(symbol, "204001" | "131810")
         || transaction_type.is_some_and(|value| {
@@ -219,6 +221,7 @@ mod tests {
         derive_rounding_account, infer_trade_direction, infer_transfer_direction,
     };
 
+    /// 尾差账户沿用手续费账户的上级路径。
     #[test]
     fn derives_rounding_account_from_fee_account_prefix() {
         assert_eq!(
@@ -227,6 +230,7 @@ mod tests {
         );
     }
 
+    /// 无代码的转账应避开要求成交数量的买卖流程。
     #[test]
     fn detects_cash_transfer_without_symbol() {
         assert_eq!(
@@ -247,6 +251,7 @@ mod tests {
         );
     }
 
+    /// 即使带代码，现金分红也不参与持仓结算。
     #[test]
     fn classifies_dividend_as_cash_income_even_with_symbol() {
         // 红利入账带有证券代码与数量（享有分红的股数），必须优先识别为
@@ -270,6 +275,7 @@ mod tests {
         );
     }
 
+    /// 划转方向先看业务用语，缺失时再看现金符号。
     #[test]
     fn infers_transfer_direction_from_type_or_amount() {
         assert_eq!(
@@ -290,6 +296,7 @@ mod tests {
         );
     }
 
+    /// 用持仓账户的层级推导配套现金账户。
     #[test]
     fn derives_cash_account_from_securities_account() {
         assert_eq!(
@@ -302,6 +309,7 @@ mod tests {
         );
     }
 
+    /// 买卖方向优先采用明确的交易类型。
     #[test]
     fn infers_trade_direction_from_type_or_amount() {
         assert_eq!(
@@ -322,6 +330,7 @@ mod tests {
         );
     }
 
+    /// 陌生业务不能凭金额推断成卖出。
     #[test]
     fn does_not_guess_direction_for_unknown_transaction_type() {
         // 非空但无法识别的业务类型不能靠金额符号猜方向：

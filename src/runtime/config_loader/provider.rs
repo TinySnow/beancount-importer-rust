@@ -1,3 +1,5 @@
+//! 查找供应商配置。独立文件和全局文件内的同名配置是候选来源，只选第一处。
+//!
 use std::path::{Path, PathBuf};
 
 use log::{info, warn};
@@ -36,6 +38,7 @@ pub(super) fn load_provider_config(
         }
     }
 
+    // 这里没有独立文件可返回。后续解析映射和历史路径时由上层取全局文件所在目录。
     if let Some((provider_key, provider_config)) = global_config
         .providers
         .iter()

@@ -1,18 +1,17 @@
-//! 运行时编排入口模块。
+//! 从一组导入要求生成账本。单文件导入也走同一条预检和写出路径。
 //!
-//! 该模块负责串联导入执行链路：加载配置、调用供应商解析、按规则转换交易、
-//! 执行排序/库存/PnL 后处理，并最终写出 Beancount 文本。
+//! # 两个容易混淆的时间点
 //!
-//! 运行时子模块职责：
-//! - `config_loader`：读取并组装运行配置；
-//! - `pipeline`：执行记录转换与后处理编排；
-//! - `sorting`：写出前确定性排序；
-//! - `inventory`：基于库存信息补全推断成本；
-//! - `pnl`：写入逐笔收益元数据；
-//! - `cli`：命令行参数与日志级别模型；
-//! - `reader`：表格读取与映射实现；
-//! - `writer`：Beancount 文本写出实现；
-//! - `provider_registry`：供应商注册与检索。
+//! - 整批预检先查找配置、映射、历史文件，核对所有输入与目标。这样第一项任务
+//!   不会覆盖最后一项任务要读的文件。预检固定文件清单，执行时才读取账单和历史内容。
+//! - 提交按文件进行。某一项执行失败就停止，前面已成功替换的文件保留。
+//!   标准输出也按任务顺序写，已交给管道的字节无法收回。
+//!
+//! # 跟踪一笔交易
+//!
+//! 从 `import` 进入 `reader` 的逐行回调，再到 `pipeline`。普通收支在读入时生成分录，
+//! 证券通过 `sorting` 先排成交顺序，再用 `inventory` 匹配买入批次，交给 `pnl` 算收益。
+//! 两条路径都在 `writer` 汇总指令并暂存正文。文件目标最后由 `write_atomic` 提交。
 
 /// 命令行参数与日志级别定义。
 ///
@@ -59,7 +58,7 @@ struct BatchConfig {
     /// 全局日志级别覆盖（可选，等同于 --log-level）
     #[serde(default)]
     log_level: Option<LogLevel>,
-    /// 全局严格模式覆盖（可选，等同于 --strict）
+    /// 批次默认严格度。单项可以覆盖它，命令行强制严格时所有任务都必须严格。
     #[serde(default)]
     strict: bool,
 }
@@ -86,7 +85,10 @@ struct BatchItem {
     strict: Option<bool>,
 }
 
-/// Both CLI and library use the same dispatch and validation.
+/// 执行单文件或批量导入。手工构造 [`Cli`] 时也会检查批量参数冲突。
+///
+/// 批量模式沿用文件里的日志级别，除非给了安静、详细或非默认级别。
+/// 单文件模式未指定输出时写标准输出。返回错误时可沿错误链查找失败阶段。
 pub fn run(cli: Cli) -> ImporterResult<()> {
     if let Some(batch) = &cli.batch {
         if cli.source.is_some()
@@ -108,16 +110,19 @@ pub fn run(cli: Cli) -> ImporterResult<()> {
     import(vec![(cli, String::new())], None)
 }
 
+/// 直接以批次文件为入口，使用文件中的日志级别和严格度。任务按声明顺序执行。
 pub fn run_batch(path: &Path) -> ImporterResult<()> {
     batch_import(path, false, None)
 }
 
+/// 展开批次文件，把每个任务转换成与单文件导入相同的参数，并附上从 1 开始的任务号。
 fn batch_import(
     path: &Path,
     force_strict: bool,
     level: Option<log::LevelFilter>,
 ) -> ImporterResult<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
+    // 仅对任务里填写的路径做展开。前导独立的 ~ 指向主目录，其他相对路径跟随批次文件。
     let resolve = |p: PathBuf| {
         if let Ok(tail) = p.strip_prefix("~")
             && let Some(home) = std::env::home_dir()
@@ -157,6 +162,7 @@ fn batch_import(
                 global_config: item.global_config.map(resolve),
                 mapping: item.mapping_file.map(resolve),
                 output: item.output.map(resolve),
+                // 用 Option 区分“继承批次”和“明确关闭”。命令行 --strict 的约束最后生效。
                 strict: force_strict || item.strict.unwrap_or(batch.strict),
                 log_level,
                 quiet: false,
@@ -169,7 +175,10 @@ fn batch_import(
     import(tasks, Some(path))
 }
 
-// Both modes build the full set of actual inputs before opening any destination.
+/// 先收齐整批实际使用的路径并校验交集，再依次执行任务。
+///
+/// 运行时才发现的表头错误、坏行或磁盘故障仍可能让后续任务失败。
+/// 这里不持有整批输出的副本，因此无法跨文件回滚。
 fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()> {
     let registry = ProviderRegistry::global();
     let mut inputs = HashSet::new();
@@ -178,8 +187,7 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
     }
     let mut outputs = std::collections::BTreeMap::new();
     let mut ready = Vec::with_capacity(tasks.len());
-    // Identical options in one batch share immutable, preflighted inputs.
-    // Each task still reads its own source and builds its own FIFO and ledger.
+    // 相同选项只做一次配置预检。共享的计划不包含账单内容、历史余额或已渲染的分录。
     let mut plans = HashMap::new();
     for (cli, task) in &tasks {
         let name = cli
@@ -213,6 +221,7 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
             )));
         }
         inputs.insert(source.canonicalize()?);
+        // 严格度影响读取器怎样处理坏行，必须参与缓存键。源文件与目标各自保存在 ready 中。
         let key = (
             name,
             cli.config.as_os_str(),
@@ -248,6 +257,7 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
         }
         ready.push((provider, source, output, loaded, context));
     }
+    // 必须等最后一个任务也选完映射和历史目录后再检查，才能挡住跨任务覆盖。
     for (dest, context) in outputs {
         if inputs.contains(&dest) {
             return Err(ImporterError::Config(format!(
@@ -264,7 +274,7 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
                     .reader
                     .visit(source, Some(&loaded.mapping), emit)
                     .map_err(|e| match e {
-                        // Streaming callbacks may fail during mapping, settlement or rendering.
+                        // 读取器会直接传回转换、结算或渲染错误。已有定位的错误沿用原阶段。
                         ImporterError::Row { .. } | ImporterError::Internal(_) => e,
                         _ => e.with_context("stage=read"),
                     })
@@ -287,6 +297,8 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
     Ok(())
 }
 
+/// 校验目标文件名并规范化父目录。新账本尚不存在，只能先解析已有的目录。
+/// 拒绝符号链接和保留后缀，避免把跳转目标或另一项任务的临时文件当成普通输出。
 fn output_path(path: &Path) -> ImporterResult<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         ImporterError::Config(format!(
@@ -321,8 +333,10 @@ fn output_path(path: &Path) -> ImporterResult<PathBuf> {
         .join(name))
 }
 
-/// Exclusive creation also rejects concurrent writers. A failed run can only
-/// unlink its own staging file. Never truncate the last successful ledger.
+/// 将单个账本写入同目录的独占临时文件，同步成功后再改名替换。
+///
+/// `create_new` 同时完成占位和争用检查。只有获得占位的写入者能进入清理分支，
+/// 否则一次失败的重试就可能删除另一进程正在写的账本。异常退出留下的文件需人工核实。
 fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut dyn io::Write) -> ImporterResult<()>,
@@ -342,12 +356,14 @@ fn write_atomic(
         ))
     })?;
     let result = (|| {
+        // 覆盖已有账本时沿用其权限。新文件在 Unix 上只给所有者读写权限。
         if let Ok(metadata) = path.metadata() {
             file.set_permissions(metadata.permissions())?;
         }
         write(&mut file)?;
         file.sync_all()
             .map_err(|e| ImporterError::Io(e).with_context("stage=sync"))?;
+        // 先关闭写句柄再改名。到这一步为止，旧账本仍能按原路径读取。
         drop(file);
         fs::rename(&pending, path).map_err(|e| ImporterError::Io(e).with_context("stage=commit"))
     })();
@@ -364,6 +380,7 @@ mod tests {
     use super::*;
     use std::thread;
 
+    /// 让多个写入者争用一个目标并模拟半途超时，旧的完整文件必须能保住。
     #[test]
     fn overlapping_writers_and_late_timeout_preserve_the_last_complete_file() {
         let dir = std::env::temp_dir().join(format!("import-overlap-{}", std::process::id()));

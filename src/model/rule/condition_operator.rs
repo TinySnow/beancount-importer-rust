@@ -6,6 +6,9 @@
 //! - 数值比较（`greater_than`、`less_than`、`between`）
 //! - 集合与空值判断（`in`、`not_empty`、`is_empty`）
 //!
+//! 字符串相等是逐字比较。若要比较金额，请注意数值区间包含两端，
+//! 缺失或无法解析的文本不会被当作零参与大小比较。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::model::rule::condition_operator::ConditionOperator;
@@ -62,6 +65,7 @@ mod serde_regex {
     use serde::{self, Deserialize, Deserializer, Serializer};
 
     /// 将正则表达式写成原始模式字符串。
+    /// 配置中只写正则原文，不保存编译器内部状态。
     pub fn serialize<S>(regex: &Regex, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -70,6 +74,7 @@ mod serde_regex {
     }
 
     /// 从模式字符串构造 [`Regex`]。
+    /// 加载配置时编译一次。表达式有误就返回配置错误，避免逐行解析时反复失败。
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Regex, D::Error>
     where
         D: Deserializer<'de>,

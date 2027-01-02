@@ -1,6 +1,7 @@
 //! 应用初始化工具。
 //!
-//! 当前主要提供日志系统初始化能力。
+//! 日志走标准错误，避免和输出到账本的正文混在一起。方括号里的位置来自 Rust 源码，
+//! 排查账单应看消息中的 `line`。只有连接终端时才给日志级别着色。
 //!
 //! # 示例
 //! ```rust,no_run
@@ -14,11 +15,14 @@
 use log::{LevelFilter, Log, Metadata, Record};
 use std::io::{self, IsTerminal, Write};
 
+/// 逐条锁定标准错误，避免并发打印时把一条诊断拆开。
 struct Stderr;
 impl Log for Stderr {
+    /// 沿用进程当前的最大日志级别。
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
         meta.level() <= log::max_level()
     }
+    /// 输出级别、调用位置和消息。诊断流写入失败不改变交易的导入结果。
     fn log(&self, record: &Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
@@ -45,12 +49,13 @@ impl Log for Stderr {
             record.args()
         );
     }
+    /// 尽力刷新诊断流，日志接口没有可供调用方处理的错误返回值。
     fn flush(&self) {
         let _ = io::stderr().flush();
     }
 }
 
-/// CLI initialization only. Do not change a library caller's logging policy.
+/// 只有成功取得全局日志器的初始化权才设置级别，避免覆盖宿主程序已有的日志策略。
 pub fn init_logger(level: LevelFilter) {
     if log::set_logger(&Stderr).is_ok() {
         log::set_max_level(level);

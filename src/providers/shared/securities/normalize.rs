@@ -1,7 +1,7 @@
-//! 证券转换中的币种与标的代码归一化工具。
+//! 将证券代码转换为持仓过账使用的商品名。例如数字开头的代码会加上 `SEC_`。
 //!
-//! 负责把 Provider 文本字段转换为 Beancount 可解析的稳定符号，
-//! 包括现金币种标准化与证券商品代码规范化。
+//! 同一代码在买入、卖出和历史回放间必须保持一致。`symbol` 元数据仍保留源代码，
+//! 便于对账。现金币种由配置和币种工具另行处理。
 
 use crate::utils::text::starts_with_ascii_letter;
 
@@ -32,18 +32,21 @@ mod tests {
     use super::normalize_security_commodity;
     use crate::utils::currency::normalize_cash_currency;
 
+    /// 常见中文币种应变成统一代码。
     #[test]
     fn normalizes_chinese_currency_to_iso_code() {
         assert_eq!(normalize_cash_currency(Some("人民币")), "CNY");
         assert_eq!(normalize_cash_currency(Some("美元")), "USD");
     }
 
+    /// 纯数字代码增加字母前缀以便写入商品名。
     #[test]
     fn prefixes_numeric_code_with_uppercase_sec_prefix() {
         let code = normalize_security_commodity("161226");
         assert_eq!(code, "SEC_161226");
     }
 
+    /// 字母开头的标的不重复添加前缀。
     #[test]
     fn keeps_alphabetic_symbol_without_sec_prefix() {
         let code = normalize_security_commodity("GC001");

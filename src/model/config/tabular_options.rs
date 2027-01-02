@@ -1,7 +1,11 @@
 //! 表格解析配置模型。
 //!
 //! 本模块定义 CSV/电子表格导入共用的解析参数。
-//! 这些参数可由供应商配置覆盖，用于适配不同导出模板。
+//! 这些选项主要控制分隔文本的读取。工作簿中的列位置来自单元格坐标，
+//! 但有些扩展名为 .xls 的文件实际是制表符文本，需要靠分隔符配置配合识别。
+//!
+//! `flexible` 让不等宽记录有机会进入映射层。例如行尾多一个空格子可以修正，
+//! 真正缺列的记录仍可能被拒绝。严格度由导入任务独立控制。
 //!
 //! # 示例
 //! ```rust
@@ -51,7 +55,8 @@ impl Default for TabularOptions {
 }
 
 impl TabularOptions {
-    /// Validate before opening any file, for both the CLI and library.
+    /// 在读取账单前核对编码和控制字符。CSV 解析器按单字节识别分隔符、引号与注释前缀，
+    /// 因此它们必须是互不相同的 ASCII 字符，也不能占用回车、换行或空字节。
     pub fn validate(&self) -> crate::error::ImporterResult<()> {
         use crate::error::ImporterError;
         let encoding = self.encoding.trim();

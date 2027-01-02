@@ -1,7 +1,7 @@
 //! 证券记录标准上下文模型。
 //!
-//! 将 `RawRecord` 中证券转换所需字段集中收敛为单一结构，
-//! 以降低下游构建函数的参数复杂度并统一基础校验。
+//! 一行只做一次规则匹配。分支拿到同一份源记录、命中结果和已验证的日期，
+//! 构造好过账后再消耗这份上下文，补上共同的展示字段。
 
 use crate::{
     error::{ImporterError, ImporterResult},
@@ -24,6 +24,7 @@ pub(super) struct SecurityRecordContext<'a> {
 }
 
 impl SecurityRecordContext<'_> {
+    /// 消耗本行上下文并应用展示规则。此后不应再由这些字段反推交易金额。
     pub fn enrich(self, tx: Transaction) -> ImporterResult<Transaction> {
         enrich(
             tx,
@@ -34,12 +35,14 @@ impl SecurityRecordContext<'_> {
         )
     }
 
+    /// 转账和现金收益必须有原始金额，缺失时才调用分支提供的错误说明函数。
     pub fn amount(&self, error: impl FnOnce() -> String) -> ImporterResult<rust_decimal::Decimal> {
         self.record
             .amount
             .ok_or_else(|| ImporterError::Conversion(error()))
     }
 
+    /// 取出一次性使用的摘要，依次尝试规则、账单摘要、业务类型和分支兜底文案。
     pub fn narration(&mut self, fallback: &str) -> String {
         self.rules
             .narration
@@ -50,6 +53,7 @@ impl SecurityRecordContext<'_> {
     }
 }
 
+/// 为分支测试构造已通过日期校验且没有命中规则的银河记录。
 #[cfg(test)]
 pub(super) fn sample(record: RawRecord, config: &ProviderConfig) -> SecurityRecordContext<'_> {
     SecurityRecordContext {

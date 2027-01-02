@@ -5,7 +5,8 @@
 //! - 供应商配置（[`ProviderConfig`]）
 //! - 字段映射（[`FieldMapping`]）
 //!
-//! 说明：`mod.rs` 仅保留高层编排，具体加载/路径解析逻辑拆分到子模块。
+//! 这里把能在读账单之前发现的错误一次前移，包括字段别名冲突、非法正则和不支持的成本方法。
+//! 列是否存在取决于实际表头，留给读取器判断。预检结果可供同一批多个任务只读共享。
 
 mod global;
 mod inventory;
@@ -33,18 +34,21 @@ pub struct LoadedConfig {
     pub provider: ProviderConfig,
     /// 字段映射配置（用于源数据列到标准字段的映射）。
     pub mapping: FieldMapping,
+    /// 已校验字符选项并准备好提取正则的读取器。每次打开文件时再绑定实际列号。
     pub reader: super::reader::tabular::TabularRecordReader,
+    /// 合并后的最终输出选项，保留供应商显式设置的零值和关闭选项。
     pub output: OutputConfig,
+    /// 依次为全局、供应商和映射的实际文件。内存默认值和编译期内嵌表没有路径。
     pub files: [Option<std::path::PathBuf>; 3],
+    /// 去重并按规范路径排序的历史清单。告警中的序号与这里的迭代顺序一致。
     pub seeds: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 /// 按约定优先级加载全局/供应商/映射配置。
 ///
-/// 加载顺序与优先级：
-/// - 显式命令行路径优先；
-/// - 约定默认路径其次；
-/// - 最后回退到内置默认值（仅全局与供应商）。
+/// 先合并默认账户与输出选项，再校验规则，最后按配置来源解析映射和历史文件。
+/// 没有单独的供应商文件时，全局文件所在目录也可能成为相对路径的起点。
+/// 仅缺失的默认候选可以继续回退，已选中文件的解析错误会直接返回。
 ///
 /// # 参数
 /// - `cli`：命令行参数，包含供应商名、配置路径、输出路径等上下文。
@@ -82,6 +86,8 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
             "inventory_seed_files requires output.booking_method FIFO".into(),
         ));
     }
+    // 单条规则内部的别名冲突属于配置错误，即使它最终不会命中任何行也要拦下。
+    // 不同规则的覆盖要等知道实际命中顺序后才处理。
     for (index, rule) in global_config
         .global_rules
         .iter()

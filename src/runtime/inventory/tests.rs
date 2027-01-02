@@ -1,7 +1,5 @@
-//! 模块说明：证券库存 lot 匹配、种子加载与成本补全能力。
-//!
-//! 文件路径：src/runtime/inventory/tests.rs。
-//! 该文件主要包含单元测试与回归测试。
+//! 从可手工核对的买入批次出发，检查卖出被分成几条过账、分别扣了哪次买入，
+//! 以及数量不足时留下什么标记。跨期样本再加入截止日、目录排除和分拆成本。
 //! 关键符号：resolves_inferred_sell_into_explicit_fifo_lots、keeps_residual_inferred_posting_when_lots_are_insufficient、resolves_explicit_cost_sell_without_date_into_dated_fifo_lots、keeps_residual_explicit_cost_sell_when_lots_are_insufficient。
 
 use std::fs;
@@ -19,6 +17,7 @@ use super::{
     resolve_inferred_cost_postings_with_inventory,
 };
 
+/// 按买入顺序拆开一条卖出，分别核对每批数量与成本。
 #[test]
 fn resolves_inferred_sell_into_explicit_fifo_lots() {
     let buy_1 = Transaction::new(
@@ -83,6 +82,7 @@ fn resolves_inferred_sell_into_explicit_fifo_lots() {
     );
 }
 
+/// 不足部分保留空成本，不能用最后一次买价凑数。
 #[test]
 fn keeps_residual_inferred_posting_when_lots_are_insufficient() {
     let buy = Transaction::new(
@@ -129,6 +129,7 @@ fn keeps_residual_inferred_posting_when_lots_are_insufficient() {
     assert!(sell_postings[1].inferred_cost);
 }
 
+/// 只指定价格的历史卖出仍按同价批次先后补齐日期。
 #[test]
 fn resolves_explicit_cost_sell_without_date_into_dated_fifo_lots() {
     let buy_1 = Transaction::new(
@@ -190,6 +191,7 @@ fn resolves_explicit_cost_sell_without_date_into_dated_fifo_lots() {
     );
 }
 
+/// 指定成本的余额不足时不借用其他成本。
 #[test]
 fn keeps_residual_explicit_cost_sell_when_lots_are_insufficient() {
     let buy = Transaction::new(
@@ -241,6 +243,7 @@ fn keeps_residual_explicit_cost_sell_when_lots_are_insufficient() {
     );
 }
 
+/// 本期卖出应能消耗上期剩余持仓。
 #[test]
 fn resolves_sell_with_cross_period_seed_inventory() {
     let mut seed_path = std::env::temp_dir();
@@ -299,6 +302,7 @@ fn resolves_sell_with_cross_period_seed_inventory() {
     let _ = fs::remove_file(seed_path);
 }
 
+/// 截止日当天也属于本期，不能从历史里再登记一次。
 #[test]
 fn skips_seed_transactions_at_or_after_cutoff() {
     let mut seed_path = std::env::temp_dir();
@@ -341,6 +345,7 @@ fn skips_seed_transactions_at_or_after_cutoff() {
     let _ = fs::remove_file(seed_path);
 }
 
+/// 分拆用移除批次的成本总和计算新单价。
 #[test]
 fn assigns_split_new_share_cost_from_removed_lots() {
     let buy = Transaction::new(
@@ -414,6 +419,7 @@ fn assigns_split_new_share_cost_from_removed_lots() {
     );
 }
 
+/// 历史扫描排除暂存目录，避免重复登记。
 #[test]
 fn skips_tmp_staging_dir_in_seed_scan() {
     let base = std::env::temp_dir().join(format!(

@@ -22,6 +22,7 @@ use crate::{
 
 use crate::runtime::reader::tabular::TabularRecordReader;
 
+/// 日期缺失时按此顺序尝试。尾部说明识别也使用同一组候选，避免误删有日期的交易。
 pub(crate) const DATE_FALLBACK_KEYS: [&str; 6] = [
     "交易日期",
     "记账日",
@@ -78,6 +79,7 @@ impl TabularRecordReader {
         record.fee = fields.decimal(&mapping.fee)?;
         record.tax = fields.decimal(&mapping.tax)?;
 
+        // 显式字段优先，再按兼容约定补缺。非空但未知的币种不能当作缺省币种入账。
         self.apply_common_fallbacks(fields, mapping, &mut record)?;
         if let Some(ref raw) = record.currency
             && crate::utils::currency::try_normalize(raw).is_none()
@@ -125,6 +127,8 @@ impl TabularRecordReader {
                 .find_map(|value| self.parse_date(value, &mapping.date_formats).map(|d| d.0));
         }
 
+        // 建行旧表正数收入、负数支出，和普通现金流的符号回退方向相反。
+        // 先保留符号确定方向，再统一取绝对值。零和缺失币种都不足以安全入账。
         let (amount, direction) = if fields.layout == Some(super::Layout::CcbSigned) {
             let Some(amount) = record.amount.take().filter(|v| !v.is_zero()) else {
                 return Err(ImporterError::Conversion(
@@ -148,6 +152,7 @@ impl TabularRecordReader {
         } else {
             return Ok(());
         };
+        // 自动识别只补空缺。分列方向单独保存，不能覆盖明确映射的“消费”“退款”等业务类型。
         record.amount = record.amount.or(amount);
         record.split_direction = direction;
         if let Some(direction) = direction {
@@ -163,7 +168,7 @@ impl TabularRecordReader {
         &self,
         fields: &Fields<'_>,
     ) -> ImporterResult<(Option<Decimal>, Option<CashflowDirection>)> {
-        // Never mix original and booked currency, even if only one side is present.
+        // 整行只从预先选定的那一组列取值，不能一侧用记账金额、另一侧拼上原币金额。
         let read = |key: &str| {
             fields
                 .get(key)
@@ -180,6 +185,7 @@ impl TabularRecordReader {
         }
     }
 
+    /// 按优先顺序选第一组至少存在一列的候选。优先记账口径，即使只有一侧也不跨组取数。
     pub(super) fn find_split_columns(
         columns: &std::collections::HashMap<&str, usize>,
     ) -> Option<(&'static str, &'static str)> {
@@ -202,6 +208,8 @@ impl TabularRecordReader {
             .find(|(c, d)| columns.contains_key(c) || columns.contains_key(d))
     }
 
+    /// 分列方向由非零值所在列决定，与单元格正负号无关。两侧非零不能自动相抵，
+    /// 两侧全空或为零也不凭空制造一笔零金额流水。
     fn split_amount(
         income: Option<Decimal>,
         expense: Option<Decimal>,
@@ -219,8 +227,10 @@ impl TabularRecordReader {
         }
     }
 
-    // Compatibility with explicit legacy mappings stops at the input boundary.
-    // No rule metadata is available here. netPnl is never a cost.
+    /// 在规则运行前取出需要参与排序和结算的源字段，兼容旧模板使用的扩展键。
+    ///
+    /// 同一事实由多处提供时要核对，例如委托日、成交时间、订单号和分拆后数量。
+    /// 只允许专用列提供分拆总成本，展示用的 `netPnl` 没有成本含义。
     fn map_statement_facts(
         &self,
         fields: &Fields<'_>,
@@ -238,6 +248,7 @@ impl TabularRecordReader {
                     .0,
             );
         }
+        // position 在普通交易里可能是持仓余额。只有确认属于证券分拆，才能把它当作新份额。
         let split = mapping.symbol.is_some() && row.is_split();
         let mut legacy = None;
         for (key, index, canonical) in fields.extra {
@@ -261,6 +272,7 @@ impl TabularRecordReader {
                 "payTime" => {
                     if let Some(normalized) = normalize_time_text(raw) {
                         let time = chrono::NaiveTime::parse_from_str(&normalized, "%H:%M:%S").ok();
+                        // 同日成交先后影响 FIFO。证券行的日期列与独立时间列不能给出不同的成交时间。
                         if row.symbol.is_some()
                             && row.executed_at.is_some()
                             && row.executed_at != time
@@ -284,6 +296,7 @@ impl TabularRecordReader {
                     }
                     legacy = Some(position);
                 }
+                // 先核对原始参考号，再允许规则改展示值，保证现金流排序依据始终来自账单。
                 "orderId" => match &row.reference {
                     Some(id) if id != raw => {
                         return Err(ImporterError::Conversion(
@@ -301,6 +314,7 @@ impl TabularRecordReader {
             let value = value.unwrap_or_else(|| raw.to_owned());
             crate::utils::metadata::insert_unique(&mut row.extra, (*key).to_owned(), value)?;
         }
+        // 新旧两种映射允许并存。按数值相等判断，避免把 3 和 3.00 当成两种份额。
         if split {
             let explicit = fields.decimal(&mapping.split_new_quantity)?;
             if matches!((explicit, legacy), (Some(a), Some(b)) if a != b) {

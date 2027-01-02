@@ -135,6 +135,7 @@ fn transaction_block<'a>(content: &'a str, needle: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no transaction block contains {needle:?}"))
 }
 
+/// 用各自的白盒配置运行六家供应商，逐项核对交易笔数、借贷方向、金额和来源信息。
 #[test]
 fn whitebox_testsets_import_end_to_end_in_strict_mode() {
     let output_dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -224,6 +225,7 @@ fn whitebox_testsets_import_end_to_end_in_strict_mode() {
     }
 }
 
+/// 把预期表头位置故意提前一行，验证自动恢复不会漏掉首笔交易。
 #[test]
 fn alipay_recovers_a_header_when_skip_header_lines_is_one_row_early() {
     let mapping: FieldMapping =
@@ -252,6 +254,7 @@ fn alipay_recovers_a_header_when_skip_header_lines_is_one_row_early() {
     assert_eq!(records[0].date, chrono::NaiveDate::from_ymd_opt(2026, 3, 1));
 }
 
+/// 无日期无金额的单格尾注在严格和普通模式下都不应产生交易。
 #[test]
 fn ccb_footer_without_date_or_amount_is_ignored_in_both_modes() {
     let path = std::env::temp_dir().join(format!(

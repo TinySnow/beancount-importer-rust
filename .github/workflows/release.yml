@@ -1,3 +1,4 @@
+# 推送 v 开头的标签时构建发布包。各平台分别打包，汇总任务下载产物后再生成校验清单。
 name: Release
 
 on:
@@ -60,6 +61,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # 可执行文件内嵌了后备映射，压缩包仍带外部模板，方便使用者改列名和账户。
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         env:
@@ -116,6 +118,7 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # 对最终分发的压缩包计算校验值，便于下载者检查文件是否完整。
       - name: Generate checksums
         run: |
           set -Eeuo pipefail

@@ -1,5 +1,8 @@
+# 对应 mapping/securities/yinhe.yml。表头改名时先检查列映射，账户和分类规则在这里调整。
+# 无证券代码的利息归本按现金处理。逆回购按每份面值 100 计本金，购回多收的部分记利息。
 name: "银河证券"
 
+# 此处的资产账户存放证券份额，券商可用资金另在 cash_account 里记录。
 default:
   asset_account: "Assets:Broker:Galaxy:Securities"
   expense_account: "Expenses:Investing:Fees"
@@ -7,6 +10,7 @@ default:
   currency: "CNY"
 
 # 证券场景扩展账户（可被规则逐条覆盖，非必填）
+# 手续费、资本利得、回购利息和舍入差额各有用途，账户名不参与反推实际费用。
 securities_accounts:
   cash_account: "Assets:Broker:Galaxy:Cash"
   fee_account: "Expenses:Broker:Galaxy:Fee"
@@ -16,10 +20,14 @@ securities_accounts:
 # 可选：跨账期 lot 预加载（相对本配置文件路径）
 # inventory_seed_files: 历史交易文件/目录，用于跨期 lot 匹配（支持目录，自动扫描 .bean）
 #   - "../../Beancount/transactions/2025/12/galaxy.bean"
+# 空列表仍会匹配当期买卖。跨期时提供此前的交易文件，早于本期第一笔有效交易的历史才会回放。
+# 历史路径以配置文件所在目录为起点，重叠目录中的账本副本可能造成重复持仓。
 inventory_seed_files: []
 
+# 部分 .xls 实际是制表符分隔的 GBK 文本，保留此分隔符才能识别这些导出。
 tabular_options:
   delimiter: "\t"
+  # 先允许列宽不同的文本行进入映射层，方便识别尾部说明。严格模式仍会检查不合要求的数据行。
   flexible: true
   encoding: "GBK"
 
@@ -28,10 +36,13 @@ has_header_row: true
 
 output:
   date_format: "%Y-%m-%d"
+  # 这是最低显示位数。更精细的份额、金额和费用仍会保留有效数字。
   decimal_places: 4
   emit_open_directives: true
+  # 先买的批次先卖。使用历史持仓或份额分拆时需要本地 FIFO 结算。
   booking_method: "FIFO"
 
+# 空列表表示没有本地规则，全局规则仍会执行。只修改分类时可先用一条已知流水核对借贷两侧。
 rules: []
 
 

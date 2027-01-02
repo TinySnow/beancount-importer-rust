@@ -1,4 +1,5 @@
 # 通用全局配置（不包含个人账户信息）
+# 先填所有来源都能共用的账户。某个供应商只覆盖其中一项时，其余未填项继续沿用这里的值。
 default:
   currency: CNY
   expense_account: Expenses:Unknown
@@ -6,14 +7,18 @@ default:
   income_account: Income:Unknown
 
 # 可选：全局规则（默认留空，避免误判）
+# 全局规则排在供应商规则之前。每组内部的 priority 数字越小越早执行。
+# 若命中的全局规则设了 terminal，后面的供应商规则也没有机会再调整分类。
 global_rules: []
 
+# 输出选项逐项继承。供应商明确设置的 false 或 0 会生效，省略才采用全局值。
 output:
   date_format: "%Y-%m-%d"
   decimal_places: 2
 
 # 可选：在一个文件中集中维护各 provider 默认配置。
 # 如果你使用 --config 指定了单独 provider 文件，则以 provider 文件为准。
+# 加载器还会先找约定位置的独立配置。只有没有找到独立文件时，才按注册名在下方查找。
 providers:
   alipay:
     name: "支付宝"

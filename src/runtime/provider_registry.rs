@@ -9,6 +9,8 @@
 //! # 设计约束
 //! - 注册表内部统一将键转换为小写，避免命令行参数大小写差异导致查找失败。
 //! - 供应商实例通过 `Arc<dyn Provider>` 存储，允许在多处共享同一实现实例。
+//! - `new` 和 `default` 都创建空表。只有 `global` 首次访问时会收集内置供应商。
+//!   自建注册表不会改变命令行使用的全局集合。
 //!
 //! # 示例
 //! ```rust
@@ -181,6 +183,7 @@ impl ProviderRegistry {
     /// assert!(registry.get("DEMO").is_some());
     /// ```
     pub fn register(&mut self, provider: Arc<dyn Provider>) {
+        // 同名注册会替换已有实例。已取出的 Arc 仍指向原实例。
         self.providers
             .insert(provider.name().to_lowercase(), provider);
     }
@@ -345,6 +348,7 @@ impl ProviderRegistry {
 
 /// 默认实现：创建空注册表。
 impl Default for ProviderRegistry {
+    /// 默认创建空注册表，适合测试中只装入指定供应商。
     fn default() -> Self {
         Self::new()
     }

@@ -1,3 +1,5 @@
+//! 配置、映射和批次文件共用 UTF-8 读取及错误定位。账单本身另有编码检测流程。
+//!
 use std::{fs, path::Path};
 
 use serde::de::DeserializeOwned;
@@ -14,6 +16,7 @@ where
     load_yaml_source(path, label).map(|(value, _)| value)
 }
 
+/// 同时返回解析结果和原文。解析时跳过开头的字节顺序标记，比较模板时保留原始字节。
 pub(super) fn load_yaml_source<T: DeserializeOwned>(
     path: &Path,
     label: &str,

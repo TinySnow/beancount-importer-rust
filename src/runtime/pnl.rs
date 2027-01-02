@@ -1,4 +1,7 @@
-//! Profit is only defined for fully resolved sales in one quote currency.
+//! 依据已结算的持仓过账和原始交易费用写入损益。展示元数据不参与计算。
+//!
+//! 卖出时按批次累加成交额与成本，毛收益等于前者减后者，净收益再扣本笔费用。
+//! 买入当笔若有费用，毛收益为零，净收益为负的费用。跨多笔核算要把买入费用也算进去。
 use crate::{
     error::{ImporterError, ImporterResult},
     model::{
@@ -9,6 +12,10 @@ use crate::{
 };
 use rust_decimal::Decimal;
 
+/// 为有价格和完整成本的卖出、以及有费用的买入写入收益信息。
+///
+/// 只有部分批次匹配时跳过整笔，避免把局部结果当成完整收益。计价币种不一致或
+/// 算术丢失精度则报错。没有汇率输入，不能直接把不同币种的数相加。
 pub(crate) fn annotate_trade_profit_metadata(
     transactions: &mut [Transaction],
 ) -> ImporterResult<()> {
@@ -24,6 +31,7 @@ pub(crate) fn annotate_trade_profit_metadata(
                 unresolved = true;
                 break;
             }
+            // 现金和差额过账没有持仓成本，不重复计入成交额。
             let Some(cost) = &p.cost else { continue };
             if quote.is_some_and(|q| q != cost.currency)
                 || p.price
@@ -41,8 +49,8 @@ pub(crate) fn annotate_trade_profit_metadata(
                     break;
                 };
                 sold = true;
-                // Sum the two legs independently. A recurring split price can
-                // lose its last digit if subtracted from a large price first.
+                // 先分别算出总卖价和总成本。如果先用较大的售价减去分拆得到的高精度单价，
+                // 可能在乘数量之前就丢失最后一位。
                 let units = amount.number.abs();
                 let add = |sum: Decimal, unit: Decimal| {
                     exact_mul(unit, units)
@@ -56,6 +64,7 @@ pub(crate) fn annotate_trade_profit_metadata(
         if quote.is_none() || unresolved {
             continue;
         }
+        // 分拆、转账以及外部手工构造且缺少交易事件的分录都不能从展示字段推算费用。
         let Some(FinancialEvent::Trade { fees, .. }) = tx.event else {
             continue;
         };
@@ -85,6 +94,7 @@ mod tests {
 
     use super::annotate_trade_profit_metadata;
 
+    /// 按键取出数值型元数据，让类型错误也能触发断言。
     fn metadata_number(tx: &Transaction, key: &str) -> Option<Decimal> {
         match tx.metadata.get(key) {
             Some(MetaValue::Number(value)) => Some(*value),
@@ -92,6 +102,7 @@ mod tests {
         }
     }
 
+    /// 分开核对买入费用、卖出毛收益和扣费后的净收益。
     #[test]
     fn annotates_trade_profit_metadata_for_buy_and_sell() {
         let buy = Transaction::new(
@@ -167,6 +178,7 @@ mod tests {
         assert_eq!(metadata_number(&transactions[1], "netPnl"), Some(dec!(0.9)));
     }
 
+    /// 规则可改展示文本，不能改变取自源行的实际费用。
     #[test]
     fn rules_cannot_overwrite_source_fees() {
         let sell = Transaction::new(
@@ -218,6 +230,7 @@ mod tests {
         );
     }
 
+    /// 任一卖出批次未定成本，都不能发布部分收益。
     #[test]
     fn skips_profit_metadata_when_sell_lot_is_unresolved() {
         let unresolved_sell = Transaction::new(

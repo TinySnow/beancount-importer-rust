@@ -5,6 +5,7 @@
 //! - 标题行中的 `payee` / `narration` / tags / links；
 //! - 过账行中的金额、成本与价格格式；
 //! - metadata 键名规范化与稳定排序输出；
+//! - 同一笔内保留标签、链接和过账的原顺序。交易元数据缩进两格，过账元数据缩进四格。
 //! - 日期格式与字符串转义。
 //!
 //! # 示例
@@ -80,6 +81,7 @@ impl BeancountWriter {
             write!(writer, "{} {}", tx.date.format(date_format), tx.flag)?;
         }
 
+        // 对手方可以省略，摘要始终有一对引号。转义由同一套文本格式化逻辑完成。
         if let Some(payee) = &tx.payee {
             write!(writer, " \"{}\"", Escaped(payee))?;
         }
@@ -114,7 +116,8 @@ impl BeancountWriter {
 
         if let Some(amount) = &posting.amount {
             let value = amount.number;
-            // decimal_places is a minimum. Never discard a fractional share or fee.
+            // 配置的是最少小数位。比如设置两位时 3 写成 3.00，0.00005 份仍要完整保留。
+            // 超出位数时只允许省略没有数值意义的尾零。
             let prec = if value.scale() <= self.config.decimal_places {
                 self.config.decimal_places
             } else {
@@ -147,6 +150,7 @@ impl BeancountWriter {
         if metadata.is_empty() {
             return Ok(());
         }
+        // 排序只移动对键值的引用，不复制长备注。比较使用保存的原键，输出前才做最后的格式检查。
         let mut entries: Vec<_> = metadata.iter().collect();
         entries.sort_unstable_by_key(|(key, _)| *key);
 
@@ -167,6 +171,7 @@ impl BeancountWriter {
         Ok(())
     }
 
+    /// 去掉日期格式两端多余的空白及成对引号，兼容把引号也写进配置值的旧写法。
     fn sanitize_date_format(raw: &str) -> &str {
         let trimmed = raw.trim();
         match trimmed.as_bytes() {

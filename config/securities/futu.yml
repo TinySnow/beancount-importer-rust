@@ -1,5 +1,8 @@
+# 对应 mapping/securities/futu.yml。表头改名时先检查列映射，账户和分类规则在这里调整。
+# 默认以美元计价。源行有明确币种时优先采用该币种，导入器不会自动把其他币种折算为美元。
 name: "富途"
 
+# 此处的资产账户存放证券份额，券商可用资金另在 cash_account 里记录。
 default:
   asset_account: "Assets:Broker:Futu:Securities"
   expense_account: "Expenses:Investing:Fees"
@@ -7,6 +10,7 @@ default:
   currency: "USD"
 
 # 证券场景扩展账户（可被规则逐条覆盖，非必填）
+# 手续费、资本利得、回购利息和舍入差额各有用途，账户名不参与反推实际费用。
 securities_accounts:
   cash_account: "Assets:Broker:Futu:Cash"
   fee_account: "Expenses:Broker:Futu:Fee"
@@ -16,6 +20,7 @@ securities_accounts:
 
 tabular_options:
   delimiter: ","
+  # 先允许列宽不同的文本行进入映射层，方便识别尾部说明。严格模式仍会检查不合要求的数据行。
   flexible: true
   encoding: "auto"
 
@@ -24,9 +29,12 @@ has_header_row: true
 
 output:
   date_format: "%Y-%m-%d"
+  # 这是最低显示位数。更精细的份额、金额和费用仍会保留有效数字。
   decimal_places: 4
+  # 先买的批次先卖。使用历史持仓或份额分拆时需要本地 FIFO 结算。
   booking_method: "FIFO"
 
+# 空列表表示没有本地规则，全局规则仍会执行。只修改分类时可先用一条已知流水核对借贷两侧。
 rules: []
 
 

@@ -3,7 +3,7 @@
 //! 本模块提供 [`FieldMapping`]，用于描述一条“原始记录”里各标准字段
 //! 应该从源数据的哪一列读取，以及读取时的补充策略。
 //!
-//! 映射中的每个字段都使用 [`FieldSpec`](crate::model::mapping::field_spec::FieldSpec)
+//! 映射中的每个字段都使用 [`FieldSpec`]
 //! 表达，因此同一份配置可以混合简写和详写语法。
 //!
 //! # 示例
@@ -38,13 +38,14 @@ use crate::model::mapping::field_spec::FieldSpec;
 
 /// 源列与标准原始记录字段之间的映射。
 ///
-/// 所有标准字段均为可选项，便于按数据源逐步配置。
-/// 未声明的字段在读取时会保持 `None`。
+/// 类型上各标准列均可省略。读取器对部分常用列有后备识别，具体必填项由业务分支决定。
+/// 例如分红只看实际现金，普通买卖还要有证券代码、成交份额以及单价或交割金额。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldMapping {
-    /// Amount columns are an exclusive pair, in the same currency.
+    /// 收入与支出必须成对声明并使用同一币种，不能同时指定单列金额。
     pub income_amount: Option<FieldSpec>,
+    /// 支出列。方向由非零值所在的列决定，两列同时非零会报错。
     pub expense_amount: Option<FieldSpec>,
     /// 交易日期字段映射。
     pub date: Option<FieldSpec>,
@@ -76,11 +77,13 @@ pub struct FieldMapping {
     /// 税费字段映射。
     pub tax: Option<FieldSpec>,
 
-    /// Securities only. The old quantity remains in quantity.
+    /// 分拆后取得的新份额总数。要移除的旧份额仍从 `quantity` 读取。
     #[serde(alias = "splitNewQuantity")]
     pub split_new_quantity: Option<FieldSpec>,
+    /// 可选的旧份额总成本核对列，不能用展示的盈亏字段替代。
     #[serde(alias = "splitTotalCost")]
     pub split_total_cost: Option<FieldSpec>,
+    /// 源委托日，参与同日成交排序。接受历史模板中的几种英文拼写。
     #[serde(
         alias = "commissionDate",
         alias = "entrust_date",
@@ -98,7 +101,7 @@ pub struct FieldMapping {
 
     /// 日期解析格式列表。
     ///
-    /// 当配置中未显式设置时，使用 [`default_date_formats`]。
+    /// 当配置中未显式设置时，使用 `default_date_formats`。
     #[serde(default = "default_date_formats")]
     pub date_formats: Vec<String>,
 }
@@ -153,6 +156,7 @@ impl FieldMapping {
     /// 返回用于映射校验与表头打分的标准字段集合。
     ///
     /// 该函数返回固定顺序迭代器，避免迭代 `HashMap` 带来的顺序不确定性。
+    /// 增加标准列时务必更新此处。遗漏会使表头恢复、重复列检查和提取正则准备看不到新字段。
     pub(crate) fn specs(&self) -> impl Iterator<Item = (&'static str, &FieldSpec)> {
         [
             ("date", self.date.as_ref()),
@@ -184,6 +188,7 @@ impl FieldMapping {
 mod tests {
     use super::FieldMapping;
 
+    /// 只写列名时应保留简写形式。
     #[test]
     fn supports_shorthand_string_syntax() {
         let yaml = r#"
@@ -209,6 +214,7 @@ amount: "金额"
         assert_eq!(amount, "金额");
     }
 
+    /// 详写中的默认值和提取选项应能一起读回。
     #[test]
     fn supports_detailed_object_syntax() {
         let yaml = r#"
@@ -229,6 +235,7 @@ amount:
         assert_eq!(amount.transformer(), Some("abs"));
     }
 
+    /// 一份模板可只对需要清洗的列使用详写。
     #[test]
     fn supports_mixed_syntax_in_one_file() {
         let yaml = r#"

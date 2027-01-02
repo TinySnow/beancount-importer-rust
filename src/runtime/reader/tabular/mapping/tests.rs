@@ -20,11 +20,12 @@ use crate::model::{
 use super::mapper::normalize_cell_value;
 use crate::runtime::reader::tabular::{RowData, TabularRecordReader};
 
+/// 构造单列映射，便于各测试只替换待验证字段。
 fn column(name: &str) -> Option<FieldSpec> {
     Some(FieldSpec::Simple(name.to_owned()))
 }
 
-// Feed synthetic rows through the same iterator as CSV and workbooks.
+/// 让合成数据复用真实 CSV 和工作簿的逐行映射路径。
 fn sample(
     strict: bool,
     mapping: Option<&FieldMapping>,
@@ -58,6 +59,7 @@ fn sample(
     Ok(records)
 }
 
+/// 严格模式下有实值的宽度错位必须被拒绝。
 #[test]
 fn strict_mode_fails_on_field_count_mismatch() {
     let result = sample(true, None, "CSV", &["A", "B"], &[(2, &["value"])]);
@@ -67,6 +69,7 @@ fn strict_mode_fails_on_field_count_mismatch() {
     );
 }
 
+/// 构造无法编译的提取表达式，区分配置错误和数据错误。
 fn invalid_extraction() -> FieldMapping {
     FieldMapping {
         payee: Some(FieldSpec::Detailed(DetailedFieldSpec {
@@ -79,6 +82,7 @@ fn invalid_extraction() -> FieldMapping {
     }
 }
 
+/// 严格模式不能跳过映射失败的记录。
 #[test]
 fn strict_mode_fails_on_mapping_error() {
     let mapping = invalid_extraction();
@@ -87,6 +91,7 @@ fn strict_mode_fails_on_mapping_error() {
     assert!(result.is_err(), "strict mode should fail on mapping error");
 }
 
+/// 错误正则影响整份配置，普通模式也必须停止。
 #[test]
 fn invalid_regex_is_a_configuration_error_even_in_non_strict_mode() {
     let mapping = invalid_extraction();
@@ -95,6 +100,7 @@ fn invalid_regex_is_a_configuration_error_even_in_non_strict_mode() {
     assert!(error.to_string().contains("invalid regex_extract"));
 }
 
+/// 展开 Excel 文字包装并保留内容。
 #[test]
 fn normalizes_excel_equals_quoted_literals() {
     assert_eq!(normalize_cell_value("=\"0\""), "0");
@@ -104,6 +110,7 @@ fn normalizes_excel_equals_quoted_literals() {
     assert_eq!(normalize_cell_value("=SUM(A1:A3)"), "=SUM(A1:A3)");
 }
 
+/// 金额和扩展列都应读取去掉 Excel 包装后的文本。
 #[test]
 fn maps_amount_and_extra_fields_after_excel_literal_normalization() {
     let mut mapping = FieldMapping {
@@ -130,6 +137,7 @@ fn maps_amount_and_extra_fields_after_excel_literal_normalization() {
     );
 }
 
+/// 数字日期要能按 Excel 基准日解析。
 #[test]
 fn parses_excel_serial_date_for_date_field() {
     let mapping = FieldMapping {
@@ -154,6 +162,7 @@ fn parses_excel_serial_date_for_date_field() {
     );
 }
 
+/// 建行分列应补齐日期、金额、方向和对方。
 #[test]
 fn infers_date_amount_direction_and_payee_from_ccb_split_columns() {
     // 模拟旧映射列名与新网银导出列名不一致的场景。
@@ -225,6 +234,7 @@ fn infers_date_amount_direction_and_payee_from_ccb_split_columns() {
     assert_eq!(records[1].payee.as_deref(), Some("公司账户"));
 }
 
+/// 工行优先用记账金额，不混入交易原币。
 #[test]
 fn infers_amount_and_direction_from_icbc_ledger_split_columns() {
     // 模拟工行“记账金额(收入/支出)”拆列，无独立收支标识列。
@@ -290,6 +300,7 @@ fn infers_amount_and_direction_from_icbc_ledger_split_columns() {
     );
 }
 
+/// 识别入账、出账列并按非零一侧选方向。
 #[test]
 fn infers_amount_and_direction_from_dzccb_inout_columns() {
     let mapping = FieldMapping {
@@ -327,6 +338,7 @@ fn infers_amount_and_direction_from_dzccb_inout_columns() {
     );
 }
 
+/// 显式 type 不能被自动推断覆盖。
 #[test]
 fn keeps_explicit_type_extra_without_overwrite() {
     let mut mapping = FieldMapping {
@@ -360,6 +372,7 @@ fn keeps_explicit_type_extra_without_overwrite() {
     );
 }
 
+/// 序列小数转换为可读的支付时间。
 #[test]
 fn normalizes_pay_time_from_excel_serial_extra_field() {
     let mut mapping = FieldMapping {
@@ -387,6 +400,7 @@ fn normalizes_pay_time_from_excel_serial_extra_field() {
     );
 }
 
+/// 完整日期时间只提取支付时刻。
 #[test]
 fn normalizes_pay_time_from_datetime_text_extra_field() {
     let mut mapping = FieldMapping {
@@ -414,6 +428,7 @@ fn normalizes_pay_time_from_datetime_text_extra_field() {
     );
 }
 
+/// 无日期无金额的单格尾注在两种模式下均跳过。
 #[test]
 fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
     let mapping = FieldMapping {
@@ -431,7 +446,7 @@ fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
             &["交易时间", "交易金额", "备注"],
             &[
                 (7, &["2026-03-01 10:00:00", "520.00", "交易成功"]),
-                // calamine may trim trailing empty cells from this footer row.
+                // calamine 读取这条尾注时，可能省略末尾连续的空单元格。
                 (9, &["以上数据仅供参考|具体内容请以柜台为准"]),
             ],
         )
@@ -441,6 +456,7 @@ fn footer_without_date_or_amount_is_skipped_in_strict_and_non_strict_modes() {
     }
 }
 
+/// 金额即使独占一格也不能当说明丢弃。
 #[test]
 fn amount_without_date_is_not_treated_as_a_footer() {
     let mapping = FieldMapping {
@@ -461,6 +477,7 @@ fn amount_without_date_is_not_treated_as_a_footer() {
     assert_eq!(records[0].date, None);
 }
 
+/// 多列缺项应交给错误处理，不能静默过滤。
 #[test]
 fn multi_column_without_date_or_amount_is_not_silently_filtered() {
     let mapping = FieldMapping {

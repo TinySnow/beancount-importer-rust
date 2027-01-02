@@ -1,12 +1,10 @@
-//! 表格读取入口（CSV/XLS/XLSX）。
+//! 表格读取入口。CSV 和工作簿分别识别表头，共用一套字段映射和错误处理。
 //!
-//! 该模块把“格式解析 + 字段映射”封装到 [`TabularRecordReader`] 中，
-//! 对外提供统一的文件读取接口。
+//! 表头有两个用途。先用映射列名确认从哪里开始读，再把每个字段绑定到固定的列位置。
+//! 无表头时用 `col_0` 到 `col_255` 作为列名，首个非空数据行决定实际宽度。
 //!
-//! 读取流程分为两步：
-//! 1. 识别表头，再从 CSV 或首张工作表逐行读取。
-//! 2. 根据可选 [`FieldMapping`](crate::model::mapping::field_mapping::FieldMapping)
-//!    将行数据映射为 [`RawRecord`](crate::model::data::raw_record::RawRecord)。
+//! 每行带着源文件的物理行号通过回调交给上层。跳过说明、空行或汇总行不应重排行号。
+//! 旧版模板只对允许自动识别的内置来源生效，显式映射由调用者负责。
 //!
 //! # 示例
 //! ```rust,no_run
@@ -42,12 +40,14 @@ mod formats;
 mod legacy;
 mod mapping;
 
+/// 格式层交给映射层的一行。行号从 1 开始，单元格下标从 0 开始，空列仍占位置。
 #[derive(Default)]
 struct RowData {
     line_no: usize,
     cells: Vec<String>,
 }
 
+/// 每成功映射一行就移交所有权。回调返回错误时必须立刻停止，不能降级成坏行警告。
 type Emit<'a> = dyn FnMut(RawRecord) -> ImporterResult<()> + 'a;
 
 /// 读取 CSV/电子表格并映射为 `RawRecord` 的统一读取器。
@@ -61,8 +61,11 @@ pub struct TabularRecordReader {
     has_header: bool,
     /// 严格模式：遇到字段数量或映射错误时立即返回错误。
     pub(in crate::runtime) strict_mode: bool,
+    /// 诊断用的供应商标识。即使用户自定义了映射也可以保留它。
     pub(in crate::runtime) provider: Option<String>,
+    /// 允许识别旧表头的内置模板名，与仅用于日志的供应商名分开。
     preset: Option<String>,
+    /// 预检阶段已编译的提取正则。空表表示已校验但没有正则，None 表示本次访问时再处理。
     patterns: Option<std::collections::HashMap<String, regex::Regex>>,
 }
 
@@ -105,6 +108,7 @@ impl TabularRecordReader {
         }
     }
 
+    /// 为固定映射准备可复用的读取器。在批量提交前就能发现非法字符选项和提取正则。
     pub(crate) fn prepare(
         config: &crate::model::config::provider::ProviderConfig,
         strict: bool,
@@ -123,7 +127,7 @@ impl TabularRecordReader {
         Ok(reader)
     }
 
-    /// 读取输入文件并映射为 [`RawRecord`](crate::model::data::raw_record::RawRecord) 列表。
+    /// 读取输入文件并映射为 [`RawRecord`] 列表。
     ///
     /// 当 `mapping` 为 `None` 时，读取器不会尝试映射标准字段，
     /// 而是把非空列作为 `extra` 字段写入原始记录。
@@ -175,8 +179,8 @@ impl TabularRecordReader {
         mapping: Option<&FieldMapping>,
         emit: &mut Emit<'_>,
     ) -> ImporterResult<()> {
-        // Internal plans already compiled their mapping. Library callers may
-        // reuse one reader with different mappings, so validate per visit.
+        // 内部任务的列映射已固定。库调用者可给同一个读取器换映射，
+        // 因此每次访问都要按当前参数校验，不能复用上次调用的提取正则。
         let prepared;
         let reader = if self.patterns.is_some() {
             self
@@ -211,8 +215,7 @@ impl TabularRecordReader {
         (0..256).map(|i| format!("col_{i}")).collect()
     }
 
-    /// Whether the mapping contains source column names that can identify a
-    /// header row during format-level recovery.
+    /// 列出可用于寻找表头的标准来源列和扩展来源列，空白名称不参与打分。
     fn header_columns(mapping: &FieldMapping) -> impl Iterator<Item = &str> {
         mapping
             .specs()
@@ -221,10 +224,12 @@ impl TabularRecordReader {
             .filter(|name| !name.trim().is_empty())
     }
 
+    /// 没有任何候选列名时无法判断哪一行更像表头，只能采用配置位置。
     fn has_header_mapping_columns(mapping: &FieldMapping) -> bool {
         Self::header_columns(mapping).next().is_some()
     }
 
+    /// 按映射项计数，要求单元格完整相等。已识别的旧表结构优先于普通的局部匹配。
     fn header_score(&self, mapping: &FieldMapping, row: &[String]) -> usize {
         if legacy::Layout::detect(self.preset.as_deref(), row).is_some() {
             return usize::MAX;
@@ -246,6 +251,7 @@ mod tests {
 
     use super::TabularRecordReader;
 
+    /// 多个候选中优先采用匹配列更多的实际表头。
     #[test]
     fn xlsx_header_score_prefers_real_header_row() {
         let reader = TabularRecordReader::new(TabularOptions::default(), 0, true, false);
@@ -270,6 +276,7 @@ mod tests {
         assert!(header_score > meta_score);
     }
 
+    /// 无表头时位置列数量固定，防止下标约定漂移。
     #[test]
     fn positional_headers_have_fixed_size() {
         let headers = TabularRecordReader::build_positional_headers();
@@ -278,6 +285,7 @@ mod tests {
         assert_eq!(headers[255], "col_255");
     }
 
+    /// 校验工作簿扩展名走对应的读取路径。
     #[test]
     fn spreadsheet_path_detection_supports_xls_and_xlsx() {
         assert!(TabularRecordReader::is_spreadsheet_path(Path::new(
@@ -294,6 +302,7 @@ mod tests {
         )));
     }
 
+    /// 配置提前一行时重新扫描找到实际 CSV 表头。
     #[test]
     fn csv_recovers_header_when_configured_skip_line_is_one_row_early() {
         let reader = TabularRecordReader::new(

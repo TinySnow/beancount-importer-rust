@@ -9,6 +9,9 @@
 //! 这些适配器都采用同一设计：只保留平台标识与默认账户参数，
 //! 具体字段解析与交易构建逻辑委托给共享现金流转换模块，降低重复实现成本。
 //!
+//! 同一支付可能同时出现在平台和银行卡账单里。转换器保留每个来源的记录，
+//! 若要排除重叠账期或通道代扣，需要在输入选择或规则中明确处理。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::{
@@ -59,6 +62,7 @@ use std::sync::Arc;
 
 use crate::interface::provider::Provider;
 
+/// 返回需要注册的支付平台。各实例不持有上一次导入的账户和规则。
 pub fn all() -> Vec<Arc<dyn Provider>> {
     vec![
         Arc::new(alipay::AlipayProvider),

@@ -11,8 +11,8 @@ use rust_decimal::Decimal;
 /// 1. 方向字段中的中英文关键词。
 /// 2. 若方向缺失或无法识别，则回退到金额符号（正数视为支出）。
 ///
-/// 该“正数即支出”的约定与当前导入源数据语义一致：
-/// 原始记录常以“绝对金额 + 方向字段”表达流水，而非借贷记账符号。
+/// 这个回退约定只适用于普通现金流。缺少可识别方向时，负数和零都走收入分支。
+/// 若输入的正负号本身表示方向，映射时先取绝对值就会丢掉这条线索。
 pub(super) fn infer_is_expense(direction: Option<&str>, amount: Decimal) -> bool {
     use crate::model::data::raw_record::CashflowDirection;
     direction
@@ -26,6 +26,7 @@ mod tests {
 
     use super::infer_is_expense;
 
+    /// 中文收支关键词优先于金额符号。
     #[test]
     fn infers_expense_from_direction_keywords() {
         assert!(infer_is_expense(Some("支出"), Decimal::ZERO));
@@ -34,6 +35,7 @@ mod tests {
         assert!(!infer_is_expense(Some("转入"), Decimal::ZERO));
     }
 
+    /// 兼容英文收入、支出提示。
     #[test]
     fn infers_expense_from_english_keywords() {
         assert!(infer_is_expense(Some("expense"), Decimal::ZERO));
@@ -42,6 +44,7 @@ mod tests {
         assert!(!infer_is_expense(Some("in"), Decimal::ZERO));
     }
 
+    /// 缺失方向时才按现金流的金额约定回退。
     #[test]
     fn falls_back_to_amount_sign_when_direction_missing() {
         assert!(infer_is_expense(None, Decimal::new(10, 0)));

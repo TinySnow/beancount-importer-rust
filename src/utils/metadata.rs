@@ -1,8 +1,10 @@
 //! 元数据键名规范化工具。
 //!
-//! 用于把供应商原始字段名转换为：
-//! - 语义稳定的英文键（如 `交易状态` -> `status`）；
-//! - 或 Beancount 可接受的 ASCII 标识符。
+//! 把交易状态、订单号等不同来源的列名整理成统一展示键。
+//!
+//! 先在读取 YAML 时检查完全重名的键，再按语义检查别名。例如同一规则里
+//! 的 `method` 和 `payment_method` 都指支付方式，值不同就无法确定意图。
+//! 不同规则之间可以按执行顺序覆盖，不能提前把所有规则合成一个无序表。
 //!
 //! # 示例
 //! ```rust
@@ -16,7 +18,7 @@ use crate::error::{ImporterError, ImporterResult};
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
-/// Aliases within one layer must agree. Never depend on HashMap iteration order.
+/// 在同一来源内加入一个值。相同键和值可合并，异值立即报错，避免遍历顺序决定账单内容。
 pub(crate) fn insert_unique<T: PartialEq>(
     map: &mut HashMap<String, T>,
     key: String,
@@ -35,6 +37,7 @@ pub(crate) fn insert_unique<T: PartialEq>(
     }
 }
 
+/// 独立整理单条规则的展示字段。预检和实际导入共用，保证同样的别名不会得出不同结论。
 pub(crate) fn rule_metadata(
     provider: &str,
     metadata: &HashMap<String, String>,
@@ -51,16 +54,19 @@ pub(crate) fn rule_metadata(
 }
 
 /// serde's default HashMap visitor silently drops earlier duplicate keys.
-/// Check exact duplicates before header binding or alias normalization.
+/// 在反序列化时逐对读取键值。先交给普通哈希表会让后一个同名键直接覆盖前者，
+/// 之后就无法区分相同声明和两份矛盾的配置。
 pub(crate) fn unique_fields<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HashMap<String, String>, D::Error> {
     struct Fields;
     impl<'de> serde::de::Visitor<'de> for Fields {
         type Value = HashMap<String, String>;
+        /// 向 YAML 解析器说明这里期望一组键值对。
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a field mapping")
         }
+        /// 边读边核对原始键。此时表头仍未知，不能提前决定旧式映射的方向。
         fn visit_map<A: serde::de::MapAccess<'de>>(
             self,
             mut input: A,
@@ -80,7 +86,7 @@ pub(crate) fn unique_fields<'de, D: serde::Deserializer<'de>>(
 /// 主要目标：与 double-entry-generator 风格键名保持兼容。
 ///
 /// # 参数
-/// - `provider`：数据来源标识（如 `alipay`、`wechat`）。
+/// - `provider` 预留来源标识，目前各平台使用相同别名表。
 /// - `raw_key`：原始字段名。
 ///
 /// # 返回值
@@ -104,7 +110,7 @@ pub fn normalize_metadata_key(_provider: &str, raw_key: &str) -> String {
     }
 
     let canonical = ensure_beancount_metadata_key(key);
-    // Acronyms and punctuation must not create lookalikes of calculated fields.
+    // 对计算字段再忽略大小写比较，避免缩写、下划线等写法绕过后面的保留字段检查。
     match canonical.to_ascii_lowercase().as_str() {
         "grosspnl" => "grossPnl".into(),
         "netpnl" => "netPnl".into(),
@@ -119,8 +125,8 @@ pub fn normalize_metadata_key(_provider: &str, raw_key: &str) -> String {
 
 /// 确保元数据键是 Beancount 可接受的 ASCII 标识符。
 ///
-/// 若键无法规范化为可用标识符，则返回稳定的
-/// 哈希键，格式为 `meta_xxxxxxxx`。
+/// 无法转换的键使用 `meta_xxxxxxxx` 形式的短哈希。该值用于生成可打印的名字，
+/// 不能据此断定原名唯一，也不保证换 Rust 版本后仍得到相同结果。
 ///
 /// # 示例
 /// ```rust
@@ -249,6 +255,7 @@ fn to_lower_camel_ascii(raw: &str) -> Option<String> {
 mod tests {
     use super::{ensure_beancount_metadata_key, normalize_metadata_key};
 
+    /// 常用中文列名应产生约定的英文键。
     #[test]
     fn maps_required_chinese_metadata_keys() {
         assert_eq!(normalize_metadata_key("alipay", "交易状态"), "status");
@@ -259,12 +266,14 @@ mod tests {
         assert_eq!(normalize_metadata_key("alipay", "商家订单号"), "merchantId");
     }
 
+    /// 相同交易分类在不同来源采用同一展示键。
     #[test]
     fn maps_category_uniformly_across_providers() {
         assert_eq!(normalize_metadata_key("alipay", "交易分类"), "txType");
         assert_eq!(normalize_metadata_key("futu", "交易分类"), "txType");
     }
 
+    /// 对方名称和账号不能因为近义词推断而混为一列。
     #[test]
     fn peer_key_mapping_is_strict() {
         assert_eq!(normalize_metadata_key("wechat", "交易对方"), "peer");
@@ -280,6 +289,7 @@ mod tests {
         );
     }
 
+    /// 自定义键回退后仍应符合标识符约定。
     #[test]
     fn fallback_keeps_ascii_identifier_valid() {
         assert_eq!(

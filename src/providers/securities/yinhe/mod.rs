@@ -63,6 +63,7 @@ fn is_interest_rollover_without_symbol(record: &RawRecord) -> bool {
 }
 
 /// 将银河特有交易类型归一化到共享语义值。
+/// 规则在归一化后匹配，两种清算用语在标准业务类型上都表现为“融券购回”。
 fn normalize_yinhe_record(mut record: RawRecord) -> RawRecord {
     if record.transaction_type.as_deref().is_some_and(|value| {
         value.contains(YINHE_REPO_SETTLEMENT_KEYWORD)
@@ -106,6 +107,7 @@ fn build_yinhe_interest_rollover_transaction(
     let broker_cash_account = crate::providers::shared::securities::broker_cash(config);
     // 先按金额确定默认借贷，再分别应用规则的账户覆盖。
     let (debit, credit) = if amount.is_sign_positive() {
+        // 利息账户只决定默认贷方。下方显式的 credit_account 仍可覆盖这次选择。
         let income = match_result
             .repo_interest_account
             .as_deref()
@@ -123,6 +125,7 @@ fn build_yinhe_interest_rollover_transaction(
             .unwrap_or("Expenses:Investing:Fees");
         (fee, broker_cash_account.as_str())
     };
+    // 到这里规则已匹配完，可以取走摘要或业务类型作为说明。
     let narration = match_result
         .narration
         .clone()
@@ -156,6 +159,7 @@ impl Provider for YinheProvider {
         "Yinhe securities statement importer"
     }
 
+    /// 输出到 source 的平台名，独立于交易对方和内部注册标识。
     fn display_name(&self) -> &'static str {
         "银河证券"
     }

@@ -4,10 +4,11 @@
 //! 模型支持链式构建交易要素（收款方、标签、链接、过账和元数据），
 //! 并提供简化版平衡校验逻辑 [`Transaction::is_balanced`]。
 //!
-//! # 平衡校验规则
-//! - 按币种分别求和，所有币种净额都必须为 0。
-//! - 允许至多一个未填写金额的过账；若恰好一个为空，视为可由 Beancount 自动补全。
-//! - 若有两个及以上未填写金额的过账，视为不平衡。
+//! # 简单平衡检查的范围
+//!
+//! 金额齐全时，逐个单位求和，全部为零才通过。恰好缺一条金额时按可自动补齐处理，
+//! 再缺一条就无法确定如何分配。这个检查不会把证券份额按成本或售价换成现金，
+//! 也不检查期初库存。涉及不同商品的交易还需结合实际过账和完整账本核对。
 //!
 //! # 示例
 //! ```rust
@@ -47,7 +48,7 @@ use std::collections::HashMap;
 /// 该类型采用 builder 风格 API，便于在解析或规则映射阶段逐步构建对象。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
-    /// Only populated during import. A serialized ledger cannot supply trusted events.
+    /// 仅在导入时记录。反序列化不能从可编辑的展示字段恢复可信的财务事件。
     #[serde(skip)]
     pub(crate) event: Option<super::FinancialEvent>,
     /// 交易日期（`YYYY-MM-DD`）。
@@ -116,7 +117,7 @@ impl Transaction {
         }
     }
 
-    /// Import facts are read-only. Manually constructed transactions have no event.
+    /// 只读查看供应商确认的交易事实。手工构造或经序列化再读回的交易没有这份信息。
     pub fn event(&self) -> Option<&super::FinancialEvent> {
         self.event.as_ref()
     }
@@ -315,7 +316,7 @@ impl Transaction {
                 missing = true;
             }
         }
-        // Beancount 可自动推导一个缺失金额。
+        // 恰有一个空金额时直接接受，尚未核算它能否同时补齐多个单位的差额。
         missing || balances.values().all(|b| b.is_zero())
     }
 }

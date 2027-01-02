@@ -1,6 +1,7 @@
 //! 文本辅助工具。
 //!
-//! 当前提供基础 ASCII 前缀判断，用于校验币种代码等标识符。
+//! 现金币种与证券商品名共用首字符检查。这里只判断第一个字符，调用方负责先清理空白，
+//! 并检查后续是否含有该标识符不允许的字符。
 //!
 //! # 示例
 //! ```rust
@@ -34,6 +35,7 @@ pub fn starts_with_ascii_letter(value: &str) -> bool {
 mod tests {
     use super::starts_with_ascii_letter;
 
+    /// 只认首字符为 ASCII 字母的代码。
     #[test]
     fn detects_ascii_letter_prefix() {
         assert!(starts_with_ascii_letter("USD"));

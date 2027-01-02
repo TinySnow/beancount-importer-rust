@@ -1,4 +1,5 @@
-//! Fault injection for downstream consumers of the public Write interface.
+//! 为公共写出接口模拟短写、中断、超时和断连。回环连接只用于制造慢速读取，
+//! 不需要外部服务。已写出的前缀无法撤回，测试同时防止重复发送和悄悄丢失尾部。
 use beancount_importer_rust::{
     model::transaction::Transaction, runtime::writer::beancount_writer::BeancountWriter,
 };
@@ -16,6 +17,7 @@ struct Unsteady<W> {
 }
 
 impl<W: Write> Write for Unsteady<W> {
+    /// 模拟一次只能接收少量字节且可能中断的下游。
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.step += 1;
         if self.step.is_multiple_of(7) {
@@ -24,6 +26,7 @@ impl<W: Write> Write for Unsteady<W> {
         self.inner
             .write(&data[..data.len().min(1 + self.step % 31)])
     }
+    /// 独立模拟最终刷新超时，防止把正文已发送误判为全部成功。
     fn flush(&mut self) -> io::Result<()> {
         if self.fail_flush {
             return Err(io::ErrorKind::TimedOut.into());
@@ -32,6 +35,7 @@ impl<W: Write> Write for Unsteady<W> {
     }
 }
 
+/// 通过本机回环连接慢速读取，核对完整字节并验证最终刷新失败会向上传递。
 #[test]
 fn slow_tcp_consumer_gets_exact_bytes_and_flush_timeout_is_not_success() {
     let writer = BeancountWriter::new(Default::default());
@@ -39,7 +43,7 @@ fn slow_tcp_consumer_gets_exact_bytes_and_flush_timeout_is_not_success() {
         chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
         "账单 \"分录\"",
     );
-    // Cross several 64 KiB output blocks and exercise the final short block.
+    // 让数据跨过多个 64 KiB 块，并留下一个不满整块的尾部。
     let rows = vec![tx; 3500];
     let mut expected = Vec::new();
     writer.write(&rows, &mut expected).unwrap();
@@ -85,6 +89,7 @@ fn slow_tcp_consumer_gets_exact_bytes_and_flush_timeout_is_not_success() {
     );
 }
 
+/// 下游接收一部分后断连或不再前进时，写出器必须结束并报告失败。
 #[test]
 fn partial_write_followed_by_disconnect_or_zero_progress_fails() {
     struct Dropped {
@@ -92,6 +97,7 @@ fn partial_write_followed_by_disconnect_or_zero_progress_fails() {
         disconnect: bool,
     }
     impl Write for Dropped {
+        /// 先接收前缀，随后按用例模拟连接重置或零字节写入。
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             if self.left == 0 && self.disconnect {
                 return Err(io::ErrorKind::ConnectionReset.into());
@@ -100,6 +106,7 @@ fn partial_write_followed_by_disconnect_or_zero_progress_fails() {
             self.left -= n;
             Ok(n)
         }
+        /// 此处不制造刷新故障，便于确认错误来自写入本身。
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }

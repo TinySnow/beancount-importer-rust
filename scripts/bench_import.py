@@ -1,4 +1,8 @@
-"""Benchmark whole CLI invocations on identical inputs, checking every output byte."""
+"""在相同合成输入上比较两份命令行程序，每轮都核对完整输出。
+
+计时包括进程启动、配置加载、转换和写文件。样本生成及结果比较在计时区间之外。
+六组负载分别观察普通收支、正则提取、等值规则、当期持仓与跨期指定成本回放。
+"""
 import argparse
 from pathlib import Path
 from statistics import median
@@ -19,6 +23,7 @@ if min(args.runs, args.lots) < 1 or args.target_lots < 0:
 
 
 def measure(work, name, provider, csv, mapping, config="", required=b""):
+    """用同一份输入交替运行两个版本。首份非空结果作为字节参照，required 另查关键分录。"""
     (work / "input.csv").write_text(csv)
     (work / "fields.yml").write_text(mapping)
     (work / "provider.yml").write_text(config or "{}")
@@ -26,6 +31,7 @@ def measure(work, name, provider, csv, mapping, config="", required=b""):
     times = [[], []]
     expected = None
     for trial in range(args.runs):
+        # 下一轮交换先后顺序，减少文件缓存和进程预热对固定一方的影响。
         for i in (trial % 2, 1 - trial % 2):
             binary = (args.old, args.new)[i].resolve()
             (work / "result.bean").unlink(missing_ok=True)
@@ -67,7 +73,7 @@ with TemporaryDirectory() as folder:
 
     if args.target_lots:
         n = args.target_lots
-        # Earlier cheap lots must survive every explicitly priced reduction.
+        # 先买入两种成本，再只扣较贵的一组。较早的低价批次要一直留到最后的卖出。
         with (work / "seed.bean").open("w") as seed:
             for day, units, cost in [(1, 1, 10), (2, 1, 12), (3, -1, 12)]:
                 seed.write(f'2026-01-{day:02} * "positions"\n')

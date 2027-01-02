@@ -9,6 +9,9 @@
 //! 2. `--verbose` 固定为 `Debug`
 //! 3. `--log-level` 或其默认值
 //!
+//! 这些开关在命令行上互斥。优先级也适用于库调用者直接构造的参数。
+//! 批量任务未提供非默认级别或快捷开关时，由批次文件选择日志级别。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::runtime::cli::Cli;
@@ -167,7 +170,7 @@ impl Cli {
     /// ```
     pub fn effective_log_level(&self) -> log::LevelFilter {
         // 这里显式写成顺序分支，确保优先级语义一目了然：
-        // quiet > verbose > explicit/default log_level。
+        // 手工构造的参数可能绕过 clap 的互斥检查，遇到冲突时优先尊重安静模式。
         if self.quiet {
             log::LevelFilter::Error
         } else if self.verbose {

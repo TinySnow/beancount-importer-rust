@@ -13,6 +13,7 @@ use crate::model::{
     data::raw_record::RawRecord,
 };
 
+/// 构造普通证券成交，隔离账户选择和方向判定。
 fn trade(
     amount: Decimal,
     tx_type: &str,
@@ -33,6 +34,7 @@ fn trade(
     }
 }
 
+/// 未写现金账户时应使用券商的后备路径。
 #[test]
 fn uses_broker_cash_account_as_fallback_in_security_trade() {
     let config = ProviderConfig {
@@ -53,6 +55,7 @@ fn uses_broker_cash_account_as_fallback_in_security_trade() {
     assert!(has_expected_cash_account);
 }
 
+/// 显式现金账户应优先于从持仓名推导的值。
 #[test]
 fn uses_explicit_securities_cash_account_when_configured() {
     let config = ProviderConfig {
@@ -77,6 +80,7 @@ fn uses_explicit_securities_cash_account_when_configured() {
     assert!(has_expected_cash_account);
 }
 
+/// 嵌套配置要真正影响现金过账。
 #[test]
 fn uses_nested_securities_cash_account_when_configured() {
     let config = ProviderConfig {
@@ -101,6 +105,7 @@ fn uses_nested_securities_cash_account_when_configured() {
     assert!(has_expected_cash_account);
 }
 
+/// 回购到期多收的金额进入指定利息账户。
 #[test]
 fn uses_explicit_repo_interest_account_when_configured() {
     let config = ProviderConfig {
@@ -126,6 +131,7 @@ fn uses_explicit_repo_interest_account_when_configured() {
     assert!(has_expected_interest_account);
 }
 
+/// 拒绝未知业务，同时检查诊断不泄露交易内容。
 #[test]
 fn rejects_unknown_transaction_type_instead_of_guessing_sell() {
     // 未知非空业务类型不能再按金额符号猜成卖出：必须显式报错。

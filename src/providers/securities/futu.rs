@@ -5,6 +5,8 @@
 //! - 银证转账与证券交易类型路由；
 //! - 过账构建、订单号与扩展字段元数据附加。
 //!
+//! 富途模板默认以美元记账。最终币种取决于源行和配置，适配器不做汇率换算。
+//!
 //! # 示例
 //! ```rust,no_run
 //! use beancount_importer_rust::{
@@ -57,6 +59,7 @@ impl Provider for FutuProvider {
         "Futu securities statement importer"
     }
 
+    /// 用中文名标记来源，和缺少交易对方时使用的默认名称 Futu 分开处理。
     fn display_name(&self) -> &'static str {
         "富途"
     }

@@ -42,6 +42,7 @@ def clean_product_name(raw: str) -> str:
 
 
 def extract_product(narration: str) -> Optional[str]:
+    """按约定顺序尝试摘要模式，取第一个识别出的产品名。未命中时不猜测。"""
     for pattern, _desc in PRODUCT_PATTERNS:
         m = re.search(pattern, narration)
         if m:
@@ -50,6 +51,11 @@ def extract_product(narration: str) -> Optional[str]:
 
 
 def scan_files(root_dir: str, fund_prefix: str):
+    """收集待修改的文件和行，不写盘。行下标从零开始，预览时才转成可读行号。
+
+    这里逐行识别常见带星号的交易头和账户前缀，只覆盖本工具约定的账本布局。
+    遇到已有产品子账户的过账会跳过，避免重复追加路径。
+    """
     root = Path(root_dir)
     changes = {}
 
@@ -73,6 +79,7 @@ def scan_files(root_dir: str, fund_prefix: str):
                     m = re.search(r'"([^"]*)"', stripped)
                     current_narration = m.group(1) if m else None
 
+            # 只有命中目标账户前缀的过账才借用前面交易头的摘要，其他账户保持原样。
             if line.strip().startswith(fund_prefix):
                 rest = line.strip()[len(fund_prefix):].lstrip()
                 if rest.startswith(':') and rest[1:].split(' ')[0].strip():
@@ -94,6 +101,7 @@ def scan_files(root_dir: str, fund_prefix: str):
 
 
 def print_diff(changes: dict, fund_prefix: str):
+    """列出逐行改动和涉及的产品。预览含账本文本，分享输出前需要脱敏。"""
     total = sum(len(v) for v in changes.values())
     print(f"共 {len(changes)} 个文件，{total} 条变更建议\n")
 
@@ -114,6 +122,10 @@ def print_diff(changes: dict, fund_prefix: str):
 
 
 def apply_changes(changes: dict):
+    """逐文件备份原文再按下标替换。再次执行会覆盖同名备份，文件之间没有整体回滚。
+
+    应用依赖扫描时的行顺序，扫描后不要同时编辑这些账本。
+    """
     total = sum(len(v) for v in changes.values())
     print(f"正在写入 {len(changes)} 个文件（共 {total} 条变更）...\n")
 

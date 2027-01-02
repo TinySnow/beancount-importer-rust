@@ -3,11 +3,9 @@
 //! 该模块定义了导入流程的统一错误枚举 [`ImporterError`] 与结果别名 [`ImporterResult`]，
 //! 用于在配置加载、记录解析、字段映射、规则匹配和数据转换等环节保持一致的错误处理接口。
 //!
-//! # 主要功能
-//! - 统一声明导入器各阶段的业务错误
-//! - 封装第三方库和标准库错误类型
-//! - 通过 `#[from]` 支持 `?` 自动错误转换
-//! - 提供统一的 `ImporterResult<T>` 返回类型
+//! 排查时从外往里看。任务上下文标出哪份输入失败，行错误记录在哪一步、哪一行，
+//! 最内层错误解释原因。路径和配置列名仍可能出现在消息中，外发前要脱敏。
+//! 需要按类型处理错误时保留 `source` 链，`with_context` 会把原因格式化成文本。
 //!
 //! # 关键类型
 //! - [`ImporterError`]：导入器统一错误枚举
@@ -20,7 +18,7 @@
 //! fn parse_line(line: &str, line_no: usize) -> ImporterResult<i32> {
 //!     line.parse::<i32>().map_err(|_| ImporterError::Parse {
 //!         line: line_no,
-//!         message: format!("invalid integer: {line}"),
+//!         message: "整数格式无效".into(),
 //!     })
 //! }
 //!
@@ -86,7 +84,7 @@ pub enum ImporterError {
         message: String,
     },
 
-    /// A physical statement or seed row. Keep the cause available to library callers.
+    /// 账单或历史文件中的物理行，行号从 1 开始。保留原始错误以便调用者继续判断。
     #[error("Parse error at line {line}: stage={stage} line={line} reason={source}")]
     Row {
         stage: &'static str,
@@ -95,7 +93,7 @@ pub enum ImporterError {
         source: Box<ImporterError>,
     },
 
-    /// CLI task context, independent of the originating stage.
+    /// 在原错误外注明导入任务。批次中的任务号、历史文件序号和源行号分别计数。
     #[error("{context}: {source}")]
     Task {
         context: String,
@@ -152,6 +150,7 @@ pub enum ImporterError {
 }
 
 impl ImporterError {
+    /// 在最了解失败位置的地方标注行号，防止流式回调的错误被误报为读文件失败。
     pub(crate) fn at_row(self, stage: &'static str, line: usize) -> Self {
         Self::Row {
             stage,
@@ -160,6 +159,7 @@ impl ImporterError {
         }
     }
 
+    /// 补充供应商、文件等任务信息，同时让调用者仍能沿错误链找到行级原因。
     pub(crate) fn in_task(self, context: String) -> Self {
         Self::Task {
             context,

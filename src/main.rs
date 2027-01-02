@@ -1,12 +1,7 @@
 //! 主入口模块
 //!
-//! 该模块是程序的命令行入口点，负责解析命令行参数并启动导入运行时。
-//!
-//! # 主要功能
-//! - 解析命令行参数
-//! - 初始化日志系统
-//! - 调用核心应用逻辑
-//! - 处理错误并设置退出码
+//! 命令行解析和退出码在这里处理。运行时会按单笔或批量设置日志，
+//! 库调用者可以直接处理返回的错误，无需结束进程。
 //!
 //! # 示例
 //! ```bash
@@ -22,9 +17,11 @@ use beancount_importer_rust::{app, runtime::cli::Cli};
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 use std::process::ExitCode;
 
+/// 保留参数来源，以便区分省略配置路径与显式指定同名文件这两种情况。
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    // 两种情况的路径都可能是 config.yml。只有省略时才能继续尝试分层配置。
     if matches.value_source("config") == Some(ValueSource::CommandLine) && !cli.config.is_file() {
         eprintln!(
             "Error: stage=config missing --config {}",

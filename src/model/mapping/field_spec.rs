@@ -7,6 +7,9 @@
 //! `FieldSpec` 通过 `#[serde(untagged)]` 同时兼容这两种 YAML 语法，
 //! 便于在配置文件中按需增量升级。
 //!
+//! 详细写法先从单元格或默认值取文本，再进行正则提取，数值字段最后应用变换。
+//! 默认值只补原始空缺。正则没有匹配时不再重试默认值，提取到非法数字也不能当成零。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::model::mapping::field_spec::FieldSpec;

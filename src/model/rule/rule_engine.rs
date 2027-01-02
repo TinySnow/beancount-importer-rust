@@ -78,20 +78,28 @@ use crate::model::{
 use super::condition_operator::ConditionOperator;
 use std::collections::HashMap;
 
-/// Only index a necessary predicate. OR and multi-field alternatives must
-/// still be evaluated in full. Stored positions encode all precedence rules.
+/// 每份配置只建立一次候选规则索引。索引只用于排除肯定不会命中的规则，
+/// 候选仍须执行完整条件。所有位置都指向同一份已经确定执行顺序的列表。
 pub struct RuleEngine<'a> {
+    /// 全局规则在前，供应商规则在后，每一组内部独立排序。
     ordered: Vec<&'a Rule>,
+    /// 字段名、文本值到规则序号列表的两层索引。
     exact: HashMap<&'a str, HashMap<&'a str, Vec<usize>>>,
+    /// 找不到必要等值条件的规则序号，每条记录都要检查。
     general: Vec<usize>,
 }
 
 impl<'a> RuleEngine<'a> {
+    /// 分组稳定排序，再为每条规则至多选择一个必要的单字段等值条件作为索引。
+    ///
+    /// 例如“商户为甲且金额大于 10”可按商户筛选。如果改成“或”，商户乙也可能
+    /// 仅靠金额命中，就不能这样筛选。只取一个条件还能避免同一规则被应用两次。
     pub fn new(provider_rules: &'a [Rule], global_config: &'a GlobalConfig) -> Self {
         let mut ordered = Vec::new();
         for scope in [global_config.global_rules.as_slice(), provider_rules] {
             let start = ordered.len();
             ordered.extend(scope);
+            // 只排序刚放入的这一组。即使供应商的数字优先级更小，也不能越过全局规则。
             ordered[start..].sort_by_key(|r: &&Rule| (r.priority, r.specificity()));
         }
         let mut engine = Self {
@@ -125,6 +133,8 @@ impl<'a> RuleEngine<'a> {
         engine
     }
 
+    /// 按顺序合并命中动作，供库调用者查看使用原始元数据键的结果。
+    /// 匹配只读源记录，已命中的动作不会改变后续条件看到的值。
     pub fn match_record(&self, record: &RawRecord) -> MatchResult {
         let mut result = MatchResult::default();
         self.for_each_match(record, |rule, captures| {
@@ -135,8 +145,8 @@ impl<'a> RuleEngine<'a> {
         result
     }
 
-    // Public callers can construct an engine without CLI preflight. Normalize
-    // each matched action separately, never the combined map of several rules.
+    /// 导入时逐条检查命中动作里的别名，兼容未经过命令行预检的库调用。
+    /// 先规范化当前动作，再覆盖之前的键。若先合并所有动作，就无法区分单条冲突和跨规则覆盖。
     pub(crate) fn match_for_import(
         &self,
         record: &RawRecord,
@@ -158,6 +168,8 @@ impl<'a> RuleEngine<'a> {
         Ok(result)
     }
 
+    /// 合并候选并恢复原执行顺序。每次命中把本条规则及其捕获组交给调用方，
+    /// 遇到终止规则或处理错误立即停止，全局终止也会拦住后续供应商规则。
     fn for_each_match<E>(
         &self,
         record: &RawRecord,
@@ -174,6 +186,7 @@ impl<'a> RuleEngine<'a> {
         let selected = if candidates.is_empty() {
             &self.general
         } else {
+            // 哈希桶的遍历顺序不固定，必须和普通规则一起按预排序号还原优先级。
             candidates.extend_from_slice(&self.general);
             candidates.sort_unstable();
             &candidates
@@ -181,11 +194,13 @@ impl<'a> RuleEngine<'a> {
         let mut captures = Vec::new();
         for &index in selected {
             let rule = self.ordered[index];
+            // 同一规则内按条件顺序追加捕获组，下一条规则从第 1 组重新计数。
             captures.clear();
             let mut matches = |condition: &super::condition::Condition| {
                 Matcher::matches_with_captures(condition, record, &mut captures)
             };
             let hit = match rule.match_mode {
+                // 空条件列表不能因为 all 对空集合返回真而成为误吞所有交易的规则。
                 MatchMode::And => {
                     !rule.conditions.is_empty() && rule.conditions.iter().all(&mut matches)
                 }
@@ -218,6 +233,7 @@ mod tests {
 
     use super::RuleEngine;
 
+    /// 用完整扫描作为参照，索引优化不能改变覆盖次序、备选条件和终止行为。
     #[test]
     fn index_matches_linear_scan_with_overrides_alternatives_and_terminal_rules() {
         let rules: Vec<Rule> = serde_yaml::from_str(
@@ -267,6 +283,7 @@ mod tests {
         }
     }
 
+    /// 全局先执行，供应商后执行并保留最后的单值。
     #[test]
     fn provider_rules_override_global_rules() {
         let global_rule = Rule {
@@ -315,6 +332,7 @@ mod tests {
         );
     }
 
+    /// 验证正则分组能填入动态账户名。
     #[test]
     fn regex_capture_groups_substituted_in_account_fields() {
         let rule = Rule {

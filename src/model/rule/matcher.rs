@@ -69,6 +69,7 @@ impl Matcher {
             .iter()
             .chain(condition.fields.iter().flatten())
             .any(|field| {
+                // 数值条件直接比较源十进制数。扩展列只有文本，确实要比较大小时才解析。
                 let numeric = || match field.as_str() {
                     "amount" => record.amount,
                     "quantity" => record.quantity,
@@ -87,6 +88,7 @@ impl Matcher {
                     }
                     _ => {}
                 }
+                // 缺失字段只满足 is_empty。不能把缺失一律转换成空串，否则 equals 也可能命中。
                 let Some(value) = Self::field_value(record, field) else {
                     return matches!(condition.operator, IsEmpty);
                 };
@@ -99,8 +101,10 @@ impl Matcher {
                     In(options) => options.iter().any(|s| s == text),
                     IsEmpty => text.is_empty(),
                     NotEmpty => !text.is_empty(),
+                    // 没有括号捕获时只检查是否匹配。带分组时跳过第 0 组的完整匹配结果。
                     Regex(re) if re.captures_len() == 1 => re.is_match(text),
                     Regex(re) => re.captures(text).is_some_and(|groups| {
+                        // 可选组缺失也要占一位。例如第一组未出现时，第二组仍然对应动作里的 {2}。
                         captures.extend(
                             groups
                                 .iter()
@@ -119,6 +123,7 @@ impl Matcher {
     /// 对于标准强类型字段（日期、数值）会按统一格式转换成字符串，
     /// 其余字段通过 `record.get` 走扩展字段回退链路。
     pub(super) fn field_value<'a>(record: &'a RawRecord, field_name: &str) -> Option<Cow<'a, str>> {
+        // 用相同的文本表示建立等值索引和逐条复核。金额去掉多余小数零，日期固定为年月日。
         match field_name {
             "date" => record
                 .date
@@ -151,6 +156,7 @@ mod tests {
 
     use super::*;
 
+    /// 提供多种标准字段，供条件测试只改变比较方式。
     fn make_record(payee: &str, amount: Decimal) -> RawRecord {
         let mut record = RawRecord::new();
         record.payee = Some(payee.to_string());
@@ -158,6 +164,7 @@ mod tests {
         record
     }
 
+    /// 等值匹配要求文本相等。
     #[test]
     fn test_equals_match() {
         let condition =
@@ -172,6 +179,7 @@ mod tests {
         ));
     }
 
+    /// 正则匹配可识别符合模式的文本。
     #[test]
     fn test_regex_match() {
         let condition = Condition::new_single(
@@ -192,6 +200,7 @@ mod tests {
         ));
     }
 
+    /// 金额比较按十进制数值判断，避免按字符串排序。
     #[test]
     fn test_greater_than_match() {
         let condition =
@@ -206,6 +215,7 @@ mod tests {
         ));
     }
 
+    /// 任意一个候选字段落入列表就应命中。
     #[test]
     fn test_multi_field_in_match() {
         let mut record = RawRecord::new();
@@ -226,6 +236,7 @@ mod tests {
         assert!(!Matcher::matches(&condition, &record2));
     }
 
+    /// 跨字段正则由命中的字段提供捕获内容。
     #[test]
     fn test_multi_field_regex_captures() {
         let mut record = RawRecord::new();
@@ -250,6 +261,7 @@ mod tests {
         assert_eq!(captures, vec!["天弘沪深300ETF联接C"]);
     }
 
+    /// 只配置字段数组时也要能匹配。
     #[test]
     fn test_fields_only_config() {
         let condition = Condition {

@@ -14,8 +14,8 @@ use super::{
 
 /// 构建“券商 <-> 银行”现金划转交易。
 ///
-/// 划转方向可被规则中的 `debit_account` / `credit_account` 覆盖。
-/// 若规则未覆盖，则使用 Provider 配置或模块默认账户。
+/// 转入和转出都从券商现金账户的视角判断。规则可以分别替换两个账户，
+/// 没有指定银行账户的一侧使用临时划转账户，便于之后核对银行流水。
 pub(super) fn build_cash_transfer_transaction(
     mut ctx: SecurityRecordContext,
 ) -> ImporterResult<Transaction> {
@@ -38,6 +38,7 @@ pub(super) fn build_cash_transfer_transaction(
         transfer_amount,
         ctx.config.cash_currency(record.currency.as_deref()),
     );
+    // 先尝试用转账类型补交易对方。这里关闭普通买卖使用的券商默认名称。
     record.payee = record.payee.take().or(record.transaction_type.take());
     ctx.default_payee = None;
     ctx.enrich(tx)
@@ -56,6 +57,7 @@ mod tests {
         data::raw_record::RawRecord,
     };
 
+    /// 银证转账也要沿用显式配置的券商现金账户。
     #[test]
     fn uses_explicit_securities_cash_account_for_cash_transfer() {
         let config = ProviderConfig {

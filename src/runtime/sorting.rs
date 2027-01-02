@@ -1,4 +1,7 @@
-//! Stable ordering uses statement facts captured before any rule executes.
+//! 用规则执行前的原始字段决定顺序。证券排序影响谁先消耗持仓，现金流排序只影响展示。
+//!
+//! 证券行先保存在连续缓冲中，排序时只移动日期、行序号和指向字段的索引。
+//! 这样即使最后一行才出现手续费，也不用给前面每一行分配一个空的十进制数。
 use crate::model::{
     data::raw_record::{CashflowDirection, RawRecord},
     transaction::SplitTerms,
@@ -7,14 +10,16 @@ use chrono::{NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use std::ops::Range;
 
-/// Keep the original optional commission date. Its fallback is only for sorting.
+/// 一行的排序信息和取数位置。委托日缺失时只在比较时借用交易日，还原时仍是空值。
 struct TradeKey {
     day: Option<NaiveDate>,
     placed: Option<NaiveDate>,
     time: Option<NaiveTime>,
     index: usize,
     line: usize,
+    /// 这一行占用的文本字段下标范围，末尾按键、值交替保存扩展字段。
     text: Range<usize>,
+    /// 数值起点。数值个数由存在位图决定，因此无需再保存结束下标。
     numbers: usize,
     text_mask: u8,
     number_mask: u8,
@@ -22,9 +27,8 @@ struct TradeKey {
     split: Option<Box<SplitTerms>>,
 }
 
-/// Store only populated cells. Each row points into two packed sequences.
-/// One bit distinguishes a missing field from a present zero or empty string.
-/// The same field list drives packing and unpacking, in exactly the same order.
+/// 将文本和数值分开存放。每组用一个字节标记哪些列有值，显式零和空字符串都占位置。
+/// 新增标准列要同时考虑这里的容量和下方的列清单，否则排序后恢复的记录可能丢字段。
 #[derive(Default)]
 pub(super) struct TradeRows {
     order: Vec<TradeKey>,
@@ -33,6 +37,7 @@ pub(super) struct TradeRows {
     positions: bool,
 }
 
+/// 按列顺序只存有值的单元格，最低位对应第一列。超过八列时让编译直接失败。
 fn pack<T, const N: usize>(cells: [Option<T>; N], mut store: impl FnMut(T)) -> u8 {
     const { assert!(N <= u8::BITS as usize) };
     let mut mask = 0;
@@ -45,15 +50,18 @@ fn pack<T, const N: usize>(cells: [Option<T>; N], mut store: impl FnMut(T)) -> u
     mask
 }
 
+/// 无论是否有值都消耗一个标记位。只有置位时才推进数据游标，避免后续列错位。
 fn unpack<T>(mask: &mut u8, next: impl FnOnce() -> T) -> Option<T> {
     let present = *mask & 1 != 0;
     *mask >>= 1;
     present.then(next)
 }
 
+/// 用同一份列清单生成存入和还原代码。调整顺序时两端必须同步。
 macro_rules! trade_columns {
     (text: $($text:ident),+; numbers: $($number:ident),+) => {
         impl TradeRows {
+            /// 记住写入前的起点，再把普通文本和扩展键值连续存入这一行的范围。
             pub fn push(&mut self, row: RawRecord) {
                 let start = self.text.len();
                 let numbers = self.numbers.len();
@@ -72,8 +80,10 @@ macro_rules! trade_columns {
                 });
             }
 
+            /// 消耗整张表，每次恢复一行。返回的布尔值对全表一致，包含没有代码的转账行。
             pub fn ordered(mut self) -> impl Iterator<Item = (RawRecord, bool)> {
                 if self.positions {
+                    // 最后一级键是唯一的原始行序号。因此即使用不稳定排序，同一时刻也保持输入次序。
                     self.order.sort_unstable_by_key(|k| {
                         (k.day, k.placed.or(k.day).unwrap_or_default(), k.time, k.index)
                     });
@@ -89,6 +99,7 @@ macro_rules! trade_columns {
                         split: key.split, split_direction: key.direction,
                         $($text: unpack(&mut key.text_mask, &mut string),)+
                         $($number: unpack(&mut key.number_mask, &mut number),)+
+                        // 读完标准字段后剩下的文本一定成对，每次跨两格取一组扩展键和值。
                         extra: text.step_by(2).map(|j| {
                             (self.text[j].to_owned(), self.text[j + 1].to_owned())
                         }).collect(),
@@ -105,8 +116,10 @@ trade_columns! {
     numbers: amount, quantity, unit_price, fee, tax
 }
 
+/// 现金流依次比较交易日、委托日、参考号。两个布尔值让缺失项排在有值项后面。
 pub(super) type CashKey = (NaiveDate, bool, Option<NaiveDate>, bool, Option<Box<str>>);
 
+/// 空白参考号按缺失处理。完全相同的键由写出器按原始字节偏移保序。
 pub(super) fn cash_key(row: &RawRecord) -> CashKey {
     let date = row.commission_date;
     let order = row
@@ -130,6 +143,7 @@ mod tests {
 
     use super::{RawRecord, cash_key};
 
+    /// 先比较交易日，再比较委托日，避免混排不同交易日。
     #[test]
     fn sorts_by_trade_date_then_commission_date_ascending() {
         let day = |n| NaiveDate::from_ymd_opt(2026, 1, n);
@@ -152,6 +166,7 @@ mod tests {
         );
     }
 
+    /// 证券排序后还原可选列、扩展字段与原物理行号。
     #[test]
     fn sparse_trade_columns_restore_original_values_and_source_lines() {
         use super::{CashflowDirection, SplitTerms, TradeRows};
@@ -205,6 +220,7 @@ mod tests {
         assert!(actual.next().is_none());
     }
 
+    /// 只有末行出现的字段不应占用前面所有行的存储。
     #[test]
     fn sparse_tail_does_not_allocate_empty_cells() {
         use super::TradeRows;
@@ -234,6 +250,7 @@ mod tests {
         }
     }
 
+    /// 遍历不同存在位组合，核对空值还原和无代码时的输入顺序。
     #[test]
     fn every_text_and_decimal_mask_round_trips_in_source_order_without_symbols() {
         use super::TradeRows;

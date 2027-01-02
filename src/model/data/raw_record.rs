@@ -4,10 +4,11 @@
 //! 该类型尽量保留上游原始语义，并通过 `extra` 字段承载供应商特有字段，
 //! 以便后续映射规则统一读取。
 //!
-//! # 主要职责
-//! - 保存跨供应商通用字段（日期、金额、币种、摘要等）
-//! - 保存证券场景字段（标的、数量、单价、费用、税费等）
-//! - 通过 [`RawRecord::get`] 提供统一的“按字段名取值”能力
+//! 例如银行的“退款”描述业务类型，收入列的非零金额描述资金方向。两者需要同时保留，
+//! 前者让规则识别退款，后者决定哪一侧增加现金。时间与委托日同理，展示备注不能改动成交顺序。
+//!
+//! 行号、时间、分列方向和分拆信息等运行时字段跳过序列化。若要增加影响结算的字段，
+//! 同时检查其在读取、证券排序暂存与还原、事件构造中的传递。
 //!
 //! # 示例
 //! ```rust
@@ -35,11 +36,14 @@ use std::collections::HashMap;
 /// 收支分列提供的资金方向独立于银行的业务类型、规则字段和金额符号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CashflowDirection {
+    /// 收入或转入，通常增加本方资产。
     Income,
+    /// 支出或转出，通常减少本方资产。
     Expense,
 }
 
 impl CashflowDirection {
+    /// 识别中英文方向提示。未知文本保持未定，留给调用方判断能否使用符号回退。
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let normalized = raw.to_ascii_lowercase();
         if raw.contains("支出")
@@ -59,6 +63,7 @@ impl CashflowDirection {
         }
     }
 
+    /// 返回补入规则字段的统一中文方向，避免不同银行的“转入”和“收入”需要重复配置。
     pub fn label(self) -> &'static str {
         match self {
             Self::Income => "收入",
@@ -70,17 +75,19 @@ impl CashflowDirection {
 /// 从源账单解析出的标准化中间记录。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawRecord {
-    /// Physical source line, never exposed as user metadata.
+    /// 源文件物理行号，从 1 开始。手工构造时的零表示未知，不写入用户可见元数据。
     #[serde(skip)]
     pub source_line: usize,
+    /// 源成交时间。缺失与明确的午夜不同，同日证券按它和输入次序排列。
     #[serde(skip)]
     pub executed_at: Option<chrono::NaiveTime>,
+    /// 收支分列等来源给出的方向，不因摘要或金额取绝对值而改变。
     #[serde(skip)]
     pub split_direction: Option<CashflowDirection>,
-    /// Parsed from the statement before matching rules or rendering metadata.
+    /// 在匹配规则前解析出的源委托日，缺失时只在排序比较中借用交易日。
     #[serde(skip)]
     pub commission_date: Option<NaiveDate>,
-    /// Only splits need these fields. Keep ordinary statement rows compact.
+    /// 仅分拆需要新份额和可选总成本，按需分配以减少普通行占用。
     #[serde(skip)]
     pub split: Option<Box<crate::model::transaction::SplitTerms>>,
     /// 交易日期。
@@ -140,6 +147,8 @@ impl RawRecord {
     }
 
     /// 按字段名读取字符串值。
+    ///
+    /// 日期和十进制字段不在这里临时生成字符串。规则匹配器会单独为这些字段选择数值或文本比较。
     ///
     /// 读取顺序如下：
     /// 1. 优先匹配内置标准字段（如 `payee`、`currency`）。
@@ -210,6 +219,7 @@ impl RawRecord {
         self.extra.insert(key.into(), value.into());
     }
 
+    /// 按标准业务类型识别分拆。只有该场景才允许用旧版 position 列表示新份额。
     pub(crate) fn is_split(&self) -> bool {
         self.transaction_type.as_deref().is_some_and(|kind| {
             kind.contains("分拆")
@@ -218,10 +228,8 @@ impl RawRecord {
         })
     }
 
-    /// 判断记录是否为证券交易。
-    ///
-    /// 当前规则要求同时具备 `symbol` 与 `quantity` 才视为证券交易。
-    /// 该约束可以避免把仅有证券名称但无成交数量的普通消费误判为证券流水。
+    /// 粗略判断是否同时给出了代码和数量，不验证数量大小或买卖方向。
+    /// 分红也可能列出持有股数，实际分录必须再按业务类型分类。
     ///
     /// # 返回值
     /// - `true`：`symbol` 与 `quantity` 均存在
@@ -248,6 +256,7 @@ impl RawRecord {
 mod tests {
     use super::RawRecord;
 
+    /// 交易对方和对方账号按各自原键查询，避免错误借用其他列。
     #[test]
     fn peer_fields_are_not_aliased_to_counterparty() {
         let mut record = RawRecord::new();

@@ -1,7 +1,7 @@
 //! 表格行到 `RawRecord` 的映射编排。
 //!
 //! 该模块是 `tabular` 读取流程的"第二阶段"，负责把统一表格结构映射为
-//! [`RawRecord`](crate::model::data::raw_record::RawRecord)。
+//! [`crate::model::data::raw_record::RawRecord`]。
 //!
 //! 子模块分工：
 //! - [`record_mapper`]：单行字段映射、扩展字段与兜底推断；
@@ -27,7 +27,7 @@ use record_mapper::DATE_FALLBACK_KEYS;
 
 use crate::runtime::reader::tabular::{Emit, RowData, TabularRecordReader, legacy::Layout};
 
-// Column offsets and extraction expressions are fixed for the entire statement.
+/// 整份账单共用列位置、提取正则与候选列。切换记录时只换当前单元格切片。
 struct Fields<'a> {
     layout: Option<Layout>,
     split: Option<(&'static str, &'static str)>,
@@ -37,17 +37,21 @@ struct Fields<'a> {
     payees: &'a [usize],
     references: &'a [usize],
     currencies: &'a [usize],
+    /// 每项保存扩展原键、来源列下标和规范名称。前者供规则匹配，后者用于识别旧版别名。
     extra: &'a [(&'a str, usize, String)],
 }
 impl Fields<'_> {
+    /// 借用当前行的单元格，复用已绑定的列信息，不复制字符串和正则表。
     fn with_cells<'a>(&'a self, cells: &'a [String]) -> Fields<'a> {
         Fields { cells, ..*self }
     }
 
+    /// 按表头精确找列。缺列和单元格为空都允许字段继续尝试默认值。
     fn get(&self, name: &str) -> Option<&str> {
         self.cell(*self.columns.get(name)?)
     }
 
+    /// 只返回非空文本。短行末尾缺格也按空处理，字符串“0”仍是有效值。
     fn cell(&self, index: usize) -> Option<&str> {
         let v = self.cells.get(index)?.trim();
         (!v.is_empty()).then_some(v)
@@ -55,7 +59,7 @@ impl Fields<'_> {
 }
 
 impl TabularRecordReader {
-    // Batch preflight calls this before any destination can be committed.
+    /// 在打开账单前检查互斥的金额模式、列名和数值变换，按表达式原文去重编译正则。
     pub(crate) fn mapping_patterns(
         mapping: &FieldMapping,
     ) -> ImporterResult<HashMap<String, Regex>> {
@@ -93,7 +97,10 @@ impl TabularRecordReader {
         Ok(patterns)
     }
 
-    /// 每个文件只绑定一次列名，行和单元格在回调返回后释放。
+    /// 绑定本文件的表头，再循环读取非空行。读取函数返回假表示到达末尾。
+    ///
+    /// 普通模式可跳过映射失败的行。读取或下游回调失败要直接向上传递，
+    /// 因为它们可能意味着输入不完整、库存已经变化或暂存失败。没有任何可用行也会报错。
     pub(in crate::runtime::reader::tabular) fn map_rows(
         &self,
         source: &str,
@@ -114,6 +121,7 @@ impl TabularRecordReader {
             Ok(false)
         };
         let mut row = RowData::default();
+        // 没有表头就要先读一行确定宽度。pending 提醒下方循环先处理它，不能再跳过第一笔。
         let mut pending = !self.has_header && next(&mut row)?;
         let width = if pending {
             row.cells.len()
@@ -122,6 +130,7 @@ impl TabularRecordReader {
         };
         let columns = self.bind_columns(headers, mapping, width)?;
         let compiled;
+        // 识别出旧版布局时已经替换了映射，原先预编译的正则表不再适用。
         let patterns = if alternative.is_none()
             && let Some(patterns) = &self.patterns
         {
@@ -133,8 +142,8 @@ impl TabularRecordReader {
                 .unwrap_or_default();
             &compiled
         };
-        // Decide legacy reverse mappings by header presence once. A blank cell
-        // must never reverse the direction for just one row.
+        // 优先把右边当列名，只有表头里缺这个名字时才兼容反向写法。
+        // 方向只绑定一次，某行恰好为空不能把它的键和值调换。
         let mut extra = Vec::new();
         for (key, column) in mapping.into_iter().flat_map(|m| &m.extra_fields) {
             let binding = columns
@@ -150,8 +159,7 @@ impl TabularRecordReader {
             }
         }
         extra.sort_unstable();
-        // Bind only existing fallback columns, preserving priority even if
-        // the first candidate is blank or a sheet row omits trailing cells.
+        // 只保留表内存在的候选列，顺序按下面的清单。行内首选值为空时仍能试下一列。
         let offsets = |names: &[&str]| {
             names
                 .iter()
@@ -169,8 +177,7 @@ impl TabularRecordReader {
             layout,
             cells: &[],
         };
-        // Named spreadsheet cells carry absolute column offsets. Missing
-        // trailing cells and unnamed columns do not change the mapping.
+        // 具名工作表按坐标取值。行尾未存储的空单元格和无名列不影响已绑定的位置。
         let named_sheet = source == "XLSX" && self.has_header;
         let (mut count, mut failed) = (0, 0);
         while std::mem::take(&mut pending) || next(&mut row)? {
@@ -185,7 +192,7 @@ impl TabularRecordReader {
                 row.cells.pop();
             }
 
-            // Missing funding channel is valid only at the end of a balance export.
+            // CSV 和位置列通常必须等宽，旧版支付宝资金流水单独允许少最后一列。
             let len = row.cells.len();
             let result = if named_sheet
                 || len == width
@@ -205,6 +212,7 @@ impl TabularRecordReader {
             match result {
                 Ok(mut record) => {
                     record.source_line = row.line_no;
+                    // 此处的错误可能来自转换、库存或写出，不能落入下方只处理映射错误的分支。
                     emit(record)?;
                     count += 1;
                 }
@@ -232,7 +240,8 @@ impl TabularRecordReader {
         Ok(())
     }
 
-    // Bind named and positional columns once, before any callback can run.
+    /// 为具名列和位置列建立索引，第一条记录发出前就检查列缺失及重名歧义。
+    /// 分列缺一侧可能把整类收支漏掉，所以没有默认值时即使普通模式也拒绝。
     fn bind_columns<'a>(
         &self,
         headers: &'a [String],
@@ -263,7 +272,7 @@ impl TabularRecordReader {
                     "duplicate column '{name}' is referenced by the mapping, use unique headers"
                 )));
             }
-            // Never let a duplicate value leak back through implicit fallbacks.
+            // 没有显式引用也要从候选表删除，避免自动回退时悄悄取到重名列中的最后一个值。
             columns.remove(name);
             warn!("stage=map ignoring duplicate unmapped column '{name}'");
         }
@@ -293,8 +302,8 @@ impl TabularRecordReader {
         Ok(columns)
     }
 
-    // A merchant called Total can be a real transaction. Only a summary
-    // marker without a transaction date or an isolated note may be skipped.
+    /// 只跳过没有可识别交易日期的汇总行或孤立说明。商户名叫 Total 也可能是真实交易。
+    /// 普通说明只能有一个非空格，且不能占用金额、数量、价格、税费或分拆列。
     fn is_footer(&self, fields: &Fields<'_>, mapping: Option<&FieldMapping>) -> bool {
         let mut values = fields
             .cells

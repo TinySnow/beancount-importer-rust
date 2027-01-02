@@ -4,6 +4,9 @@
 //! - `And`：所有条件都命中才算规则命中
 //! - `Or`：任一条件命中即可
 //!
+//! 默认使用 And。这个设置只控制不同条件之间的关系。
+//! 例如同一条件检查商户或商品，同时还要求金额达标，应在两个条件之间使用 And。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::model::rule::match_mode::MatchMode;

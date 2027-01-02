@@ -1,7 +1,5 @@
-//! 模块说明：Beancount 渲染输出实现。
-//!
-//! 文件路径：src/runtime/writer/beancount_writer/tests.rs。
-//! 该文件主要包含单元测试与回归测试。
+//! 检查文件头、正文和过账的实际字节。大文件用同一批交易分别走直接写出和暂存回读，
+//! 用前者核对分块、同键排序和尾部处理。故障用例覆盖截断、断连以及刷新失败。
 //! 关键符号：test_simple_transaction、test_quoted_date_format_is_sanitized、test_inferred_cost_posting_is_rendered_as_empty_braces、test_open_directives_are_emitted_when_enabled。
 
 use chrono::NaiveDate;
@@ -10,6 +8,7 @@ use rust_decimal_macros::dec;
 use super::*;
 use crate::model::account::{amount::Amount, cost::Cost, posting::Posting, price::Price};
 
+/// 检查最小交易的标题和过账格式。
 #[test]
 fn test_simple_transaction() {
     let tx = Transaction::new(
@@ -35,6 +34,7 @@ fn test_simple_transaction() {
     assert!(result.contains("Assets:Cash"));
 }
 
+/// 兼容日期模板值中额外的成对引号。
 #[test]
 fn test_quoted_date_format_is_sanitized() {
     let tx = Transaction::new(
@@ -62,6 +62,7 @@ fn test_quoted_date_format_is_sanitized() {
     assert!(!result.starts_with("\"2024-03-01\" *"));
 }
 
+/// 待匹配成本必须写成空花括号，回放才能区分普通现金。
 #[test]
 fn test_inferred_cost_posting_is_rendered_as_empty_braces() {
     let tx = Transaction::new(
@@ -90,6 +91,7 @@ fn test_inferred_cost_posting_is_rendered_as_empty_braces() {
     assert!(result.contains("-10.00 SEC_123456 {} @ 1.23 CNY"));
 }
 
+/// 开启开户指令时应列出使用到的账户。
 #[test]
 fn test_open_directives_are_emitted_when_enabled() {
     let tx = Transaction::new(
@@ -127,6 +129,7 @@ fn test_open_directives_are_emitted_when_enabled() {
     assert!(result.contains("2024-01-01 open Expenses:Investing:Fees CNY"));
 }
 
+/// 持仓账户的开户指令需要附上配置的匹配方式。
 #[test]
 fn test_open_directives_include_booking_method_for_non_fiat_accounts() {
     let tx = Transaction::new(
@@ -161,6 +164,7 @@ fn test_open_directives_include_booking_method_for_non_fiat_accounts() {
     assert!(result.contains("2024-01-01 open Assets:Broker:Cash CNY"));
 }
 
+/// 商品指令要有日期且使用小写关键字。
 #[test]
 fn test_commodity_directive_uses_date_and_lowercase_keyword() {
     let tx = Transaction::new(
@@ -188,6 +192,7 @@ fn test_commodity_directive_uses_date_and_lowercase_keyword() {
     assert!(!result.contains("COMMODITY"));
 }
 
+/// 标签和链接紧跟交易标题。
 #[test]
 fn test_tags_and_links_are_emitted_on_header_line() {
     let tx = Transaction::new(
@@ -216,6 +221,7 @@ fn test_tags_and_links_are_emitted_on_header_line() {
     assert!(!result.contains("; Links:"));
 }
 
+/// 以稳定排序后的库输出作参照，核对转存和随机回读的所有字节。
 #[test]
 fn spilled_cash_runs_match_stably_sorted_library_output() {
     use crate::model::config::meta_value::MetaValue;
@@ -252,6 +258,7 @@ fn spilled_cash_runs_match_stably_sorted_library_output() {
     assert!(text.starts_with("2026-01-01 open Assets:A0"));
 }
 
+/// 有序转存也要保留同键次序和不足一块的尾部。
 #[test]
 fn sequential_spill_preserves_ties_and_small_final_block() {
     let mut ledger = Ledger::new(Default::default());
@@ -274,6 +281,7 @@ fn sequential_spill_preserves_ties_and_small_final_block() {
     assert!(result == expected);
 }
 
+/// 人为截断暂存文件，顺序复制和随机回读都要报告失败。
 #[test]
 fn truncated_spool_is_an_error_in_both_replay_orders() {
     for days in [[1, 2], [2, 1]] {
@@ -297,6 +305,7 @@ fn truncated_spool_is_an_error_in_both_replay_orders() {
     }
 }
 
+/// 回读过程中断连或刷新失败都要传回，不能重放整块。
 #[test]
 fn spilled_replay_propagates_disconnect_and_flush_failure_without_retry() {
     struct Sink {
@@ -305,6 +314,7 @@ fn spilled_replay_propagates_disconnect_and_flush_failure_without_retry() {
         failed: bool,
     }
     impl Write for Sink {
+        /// 模拟接收部分数据后失败的目标。
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             assert!(!self.failed, "retried after disconnect");
             if self.sent == self.limit {
@@ -315,6 +325,7 @@ fn spilled_replay_propagates_disconnect_and_flush_failure_without_retry() {
             self.sent += n;
             Ok(n)
         }
+        /// 把刷新故障与正文写入故障分开触发。
         fn flush(&mut self) -> io::Result<()> {
             Err(io::ErrorKind::TimedOut.into())
         }
@@ -345,6 +356,7 @@ fn spilled_replay_propagates_disconnect_and_flush_failure_without_retry() {
     }
 }
 
+/// Unix 临时文件在写入前就应只对本用户开放且没有目录项。
 #[cfg(unix)]
 #[test]
 fn scratch_is_private_and_unlinked_before_use() {
@@ -360,6 +372,7 @@ fn scratch_is_private_and_unlinked_before_use() {
     assert_eq!(bytes, b"private");
 }
 
+/// 正文已按序转存后才遇到更早交易，回读也应能先取内存尾段。
 #[test]
 fn late_disorder_after_sequential_spill_replays_the_pending_tail_first() {
     let mut ledger = Ledger::new(Default::default());

@@ -4,8 +4,8 @@
 //! - 记录中的 `quantity` 只是享有分红的股数，不是成交数量；
 //! - `unit_price` 通常为 0，不能用它推导成交金额。
 //!
-//! 分录模型：借券商现金账户，贷收益账户（优先 `securities_accounts.pnl_account`，
-//! 再回退 `default.income_account`）。不产生证券持仓分录、成本、费用或已实现盈亏。
+//! 正常入账时借现金、贷收益，冲回时交换两侧。费用和税额之和单独展示，
+//! 不从已给的现金金额中再扣一遍。分红不出售持仓，买卖毛收益和净收益都记零。
 
 use rust_decimal::Decimal;
 
@@ -51,6 +51,7 @@ pub(super) fn build_cash_income_transaction(
     } else {
         (cash_account, income_account)
     };
+    // 明细即使只有一项也纳入费用合计。这里不按持有股数乘单价推算现金。
     let fee_total = crate::utils::decimal::exact_add(
         record.fee.unwrap_or_default(),
         record.tax.unwrap_or_default(),
@@ -84,6 +85,7 @@ mod tests {
 
     use super::{super::context::sample, build_cash_income_transaction};
 
+    /// 提供券商现金和收益账户供分红分支使用。
     fn yinhe_config() -> ProviderConfig {
         ProviderConfig {
             default_asset_account: Some("Assets:Broker:Galaxy:Securities".to_string()),
@@ -96,6 +98,7 @@ mod tests {
         }
     }
 
+    /// 构造带证券信息的现金分红，防止误判为买卖。
     fn dividend() -> RawRecord {
         RawRecord {
             date: NaiveDate::from_ymd_opt(2026, 11, 13),
@@ -112,6 +115,7 @@ mod tests {
         }
     }
 
+    /// 核对收益和现金两侧，尤其不能冲减原有持股。
     #[test]
     fn dividend_credits_income_without_touching_holdings() {
         let tx = build_cash_income_transaction(sample(dividend(), &yinhe_config()))
@@ -136,6 +140,7 @@ mod tests {
         );
     }
 
+    /// 分红收入与买卖损益分开，后者保持零。
     #[test]
     fn dividend_has_zero_realized_pnl_metadata() {
         let tx = build_cash_income_transaction(sample(dividend(), &yinhe_config()))

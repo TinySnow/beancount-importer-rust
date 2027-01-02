@@ -1,10 +1,10 @@
 //! `open` / `commodity` 指令写出逻辑。
 //!
-//! 本模块为 [`super::BeancountWriter`] 提供账户与商品声明相关能力：
-//! - 解析 `open` / `commodity` 指令日期；
-//! - 汇总账户法币与非法币持仓特征；
-//! - 规范化 `booking_method`；
-//! - 收集需要声明的商品代码。
+//! 账户和商品必须写在第一笔交易之前，因此先逐笔汇总，最后按名称顺序输出。
+//! 账户按加完前缀的最终名称合并，商品按代码去重，两个集合都不依赖哈希表的遍历顺序。
+//!
+//! 只有带成本或价格的非法币商品才自动声明。开启开户指令后，纯现金账户列出使用过的法币，
+//! 含非法币商品的账户不限定币种，可附上配置的成本匹配方法。
 //!
 //! # 示例
 //! ```rust
@@ -50,6 +50,7 @@ use crate::{model::transaction::Transaction, utils::currency_kind::is_fiat_curre
 
 use super::{BeancountWriter, OpenAccountInfo};
 
+/// 按任务汇总的最少信息。即便输入乱序也要找到实际最早交易日。
 #[derive(Default)]
 pub(super) struct Directives {
     earliest: Option<NaiveDate>,
@@ -58,7 +59,7 @@ pub(super) struct Directives {
 }
 
 impl Directives {
-    /// One pass over postings. Account and commodity order must be stable.
+    /// 一次遍历收集账户和商品。无金额的盈亏承接行也可能需要开户，必须先登记账户再看金额。
     pub(super) fn collect(&mut self, writer: &BeancountWriter, tx: &Transaction) {
         self.earliest = Some(self.earliest.map_or(tx.date, |date| date.min(tx.date)));
         for posting in &tx.postings {
@@ -90,6 +91,7 @@ impl Directives {
         }
     }
 
+    /// 用显式开户日或最早交易日依次写开户和商品声明。各段仅在有内容时才补空行。
     pub(super) fn write(
         self,
         writer: &BeancountWriter,
@@ -117,6 +119,7 @@ impl Directives {
                 .map(str::to_ascii_uppercase);
             for (account, info) in accounts {
                 write!(out, "{date} open {account}")?;
+                // 一旦出现持仓商品，就不能只用法币清单限制这个账户，否则会排除证券本身。
                 if info.has_non_fiat {
                     if let Some(method) = &booking {
                         write!(out, " \"{method}\"")?;

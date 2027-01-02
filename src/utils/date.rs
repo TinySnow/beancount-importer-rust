@@ -6,7 +6,8 @@
 //! - `YYYY/MM/DD`
 //! - `YYYY-MM-DD`
 //!
-//! 缺失时间部分时，默认补 `00:00:00`。
+//! 这里的通用接口优先保留有效日期，时间缺失或解析失败时用午夜。
+//! 表格导入还要区分省略时间与明确写了午夜，因此使用读取器自己的日期解析流程。
 //!
 //! # 示例
 //! ```rust
@@ -34,7 +35,7 @@ use log::trace;
 /// - `s`：原始日期时间文本。
 ///
 /// # 返回值
-/// - 成功时返回 [`NaiveDateTime`](chrono::NaiveDateTime)；
+/// - 成功时返回 [`NaiveDateTime`]；
 /// - 失败时返回 `None`。
 ///
 /// # 示例
@@ -57,7 +58,7 @@ pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
     let parts: Vec<&str> = s.split_whitespace().collect();
 
     let date = parse_date_part(parts.first()?)?;
-    // 缺失时间时按 00:00:00 处理，保证仅日期文本可被接受。
+    // 只尝试第二段时间文本，无法解析时也保留日期并补午夜。
     let time = parts
         .get(1)
         .and_then(|s: &&str| parse_time_part(s))
@@ -119,24 +120,28 @@ fn parse_time_part(s: &str) -> Option<NaiveTime> {
 mod tests {
     use super::*;
 
+    /// 兼容斜杠分隔的支付宝时间。
     #[test]
     fn test_alipay_format() {
         let dt = parse_datetime("2023/12/31  3:44:00").unwrap();
         assert_eq!(dt.to_string(), "2023-12-31 03:44:00");
     }
 
+    /// 带时间的常见日期应保留时分秒。
     #[test]
     fn test_standard_format() {
         let dt = parse_datetime("2023-12-31 13:44:00").unwrap();
         assert_eq!(dt.to_string(), "2023-12-31 13:44:00");
     }
 
+    /// 只有日期时补午夜。
     #[test]
     fn test_date_only() {
         let dt = parse_datetime("2023/12/31").unwrap();
         assert_eq!(dt.to_string(), "2023-12-31 00:00:00");
     }
 
+    /// 调用只取日期的接口应丢弃时分秒。
     #[test]
     fn test_parse_date() {
         let d = parse_date("2023/12/31 3:44:00").unwrap();

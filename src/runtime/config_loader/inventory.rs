@@ -1,3 +1,5 @@
+//! 把历史账本的相对路径接到配置文件所在目录。目录展开、去重和排序由库存模块完成。
+//!
 use std::path::Path;
 
 use crate::model::config::provider::ProviderConfig;
@@ -13,10 +15,7 @@ fn is_effectively_absolute_path(raw: &str) -> bool {
         || matches!(raw.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-/// 将 `inventory_seed_files` 的相对路径解析为相对配置文件目录的绝对路径。
-///
-/// 绝对路径（含 Windows 盘符/UNC）保持不变；相对路径会被重写为
-/// `config_base_path` 所在目录下的路径字符串。
+/// 只改写相对路径。配置路径本身也可能是相对的，最终规范化要等扫描实际文件时完成。
 pub(super) fn resolve_inventory_seed_paths(
     provider_config: &mut ProviderConfig,
     config_base_path: &Path,

@@ -3,6 +3,9 @@
 //! 本模块定义可挂载到交易或过账元数据中的值类型，并提供统一的显示格式。
 //! 类型设计对齐 Beancount 元数据常见值：字符串、数值、布尔、日期和金额。
 //!
+//! 类型决定账本里的写法。字符串会加引号，十进制金额和布尔值按各自的语法输出。
+//! 例如规则写入的“0”是展示文本，结算计算出的零则是可参与数值查询的数字。
+//!
 //! # 示例
 //! ```rust
 //! use beancount_importer_rust::model::config::meta_value::MetaValue;
@@ -42,10 +45,11 @@ pub enum MetaValue {
     Amount(Amount),
 }
 
-/// Write unchanged spans directly, without building a copy for each escape.
+/// 引用原字符串，按需写出转义片段。交易对方、摘要和元数据共用，避免长文本被多次完整复制。
 pub(crate) struct Escaped<'a>(pub &'a str);
 
 impl fmt::Display for Escaped<'_> {
+    /// 只转义反斜杠、引号、换行和回车。外围的双引号由调用者根据字段语法添加。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut start = 0;
         for (i, b) in self.0.bytes().enumerate() {
@@ -56,11 +60,12 @@ impl fmt::Display for Escaped<'_> {
                 b'\r' => "\\r",
                 _ => continue,
             };
-            // Every delimiter is ASCII and therefore a UTF-8 boundary.
+            // 要替换的字符都是单字节 ASCII，切在这些位置一定不会把多字节中文字符截成两半。
             f.write_str(&self.0[start..i])?;
             f.write_str(escaped)?;
             start = i + 1;
         }
+        // 最后一个转义符到文本末尾还剩一段。完全没有特殊字符时这里直接写出原文。
         f.write_str(&self.0[start..])
     }
 }

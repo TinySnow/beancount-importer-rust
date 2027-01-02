@@ -1,11 +1,8 @@
-//! 电子表格读取实现（XLS/XLSX）。
+//! 只导入第一张工作表。XLSX、XLSM 和 XLSB 按单元格坐标拼行，旧版 XLS 读取整张表。
 //!
-//! 与 CSV 不同，电子表格导出通常存在：
-//! - 首部说明行；
-//! - 非第一行才是真正表头；
-//! - 日期/时间单元格为 Excel 序列值。
-//!
-//! 首张工作表由 calamine 加载，各行按需转换并传给映射层。
+//! 工作簿里声明的范围可能过期，空单元格也可能完全不出现在文件里。定位数据时
+//! 以实际坐标为准。例如 B、D 两列有值，中间的 C 仍应占一个空位置，不能把 D 左移。
+//! 共享字符串由工作簿持有，逐行读取也可能占用这部分内存。
 
 use std::{fs::File, io::BufReader, ops::Range, path::Path};
 
@@ -22,12 +19,12 @@ use crate::runtime::reader::tabular::{Emit, RowData, TabularRecordReader};
 
 type Workbook = Sheets<BufReader<File>>;
 
+/// 将不同工作簿读取器的错误统一标明为首表读取失败，保留底层原因。
 fn sheet_error(error: impl std::fmt::Display) -> ImporterError {
     ImporterError::Config(format!("cannot read first worksheet: {error}"))
 }
 
-// The declared dimension may be stale or reflect formatting alone. Like
-// Range::from_sparse, use only actual values, including empty text cells.
+/// 统一两种单元格读取接口。只排除真正的空单元格，显式存储的空文本仍参与范围计算。
 fn cells<'a>(
     book: &'a mut Workbook,
     name: &str,
@@ -47,6 +44,8 @@ fn cells<'a>(
         .filter(|cell| !matches!(cell, Ok(c) if c.get_value() == &DataRef::Empty)))
 }
 
+/// 逐行还原单元格，保留原始行号。`bounds` 指定列起点与最小宽度，允许后面的行扩列。
+/// 旧版整表接口已经补好空列，直接沿用它给出的范围和起始行。
 fn sheet_rows<'a>(
     book: &'a mut Workbook,
     name: &str,
@@ -65,7 +64,7 @@ fn sheet_rows<'a>(
             })
         })));
     }
-    // Calamine consumes </sheetData> on the first None. Never poll it again.
+    // 首次读到结尾时 calamine 已消费结束标签。用 fuse 保证后续探测不会再进入解析器。
     let mut cells = cells(book, name)?.fuse().peekable();
     let mut previous = 0;
     Ok(Box::new(std::iter::from_fn(move || {
@@ -73,6 +72,7 @@ fn sheet_rows<'a>(
             line_no: 0,
             cells: Vec::new(),
         };
+        // 仅取当前物理行的单元格，下一行的首格留到下次迭代。读取错误也必须继续向上传递。
         while let Some(cell) = cells.next_if(|cell| {
             row.line_no == 0
                 || cell
@@ -91,6 +91,7 @@ fn sheet_rows<'a>(
                 ))));
             }
             row.line_no = line;
+            // 工作表坐标从零开始。扣掉统一起点后再填空格，确保各行同一列始终落到相同下标。
             let col = c as usize - bounds.start;
             if row.cells.len() <= col {
                 row.cells.resize_with(col + 1, String::new);
@@ -120,8 +121,8 @@ impl TabularRecordReader {
         mapping: Option<&FieldMapping>,
         emit: &mut Emit<'_>,
     ) -> ImporterResult<()> {
-        // Some brokerage exports are GBK TSV files carrying an .xls extension.
-        // Only use the text reader for a configured tab delimiter and a text header.
+        // 有些券商给制表符分隔的文本加上 .xls 后缀。只在配置也指定制表符且开头像文本时
+        // 转给 CSV 读取器，排除带零字节或 ZIP 文件头的工作簿。
         if self.tabular_options.delimiter == '\t'
             && path
                 .extension()
@@ -147,8 +148,8 @@ impl TabularRecordReader {
             .into_iter()
             .next()
             .ok_or_else(|| ImporterError::Config("spreadsheet has no worksheets".into()))?;
-        // Positional columns and exact legacy layouts depend on the whole
-        // sheet's occupied width. Named columns can stream at absolute offsets.
+        // 按位置取列和完整比对旧表头都依赖全表实际宽度，末行也可能首次出现最右一列。
+        // 普通具名列直接按绝对位置读，省去一次完整扫描。
         let mut bounds = 0..0;
         if (!self.has_header || matches!(self.preset.as_deref(), Some("alipay" | "ccb")))
             && matches!(workbook, Sheets::Xlsx(_) | Sheets::Xlsb(_))
@@ -172,8 +173,8 @@ impl TabularRecordReader {
             let full = search.map_or(1, |m| Self::header_columns(m).count());
             let mut high = 0;
             let mut last = 0;
-            // Include earlier rows when a bank shortens its preamble. Never
-            // discard a matching header solely because of the configured skip.
+            // 银行可能缩短了说明区，配置跳过位置前面的表头也要参与。这里相对首个读取到的行计数，
+            // 日志与行错误仍使用工作表中的原始行号。
             for row in rows.by_ref() {
                 let row = row?;
                 let i = row.line_no - *first.get_or_insert(row.line_no);
@@ -184,6 +185,7 @@ impl TabularRecordReader {
                 let score = search.map_or(usize::from(i == self.skip_lines), |m| {
                     self.header_score(m, &row.cells)
                 });
+                // 同分优先配置位置，否则保留先出现的候选。全命中且已看到配置位置后可以停止。
                 if score > high || (score == high && i == self.skip_lines) {
                     skip = i;
                     high = score;
@@ -207,8 +209,8 @@ impl TabularRecordReader {
                 first.unwrap_or(1) + skip,
                 headers.len()
             );
-            // A partial match or earlier header can require a second pass.
-            // No callbacks have run, so the selected data rows are emitted once.
+            // 如果为了比较候选已越过最终表头，重开迭代器找回其后的数据。
+            // 前一遍没有执行回调，每条数据只会入账一次。
             if last != skip {
                 drop(rows);
                 rows = sheet_rows(&mut workbook, &name, bounds)?;
@@ -236,6 +238,7 @@ impl TabularRecordReader {
         )
     }
 
+    /// 去除文本两端空白，尝试将科学计数法书写的整数展开，普通字符串保留原内容。
     fn normalize_text(value: &str) -> String {
         let trimmed = value.trim();
         // XLSX 中将大整数存为文本时可能以科学计数法写出
@@ -243,6 +246,7 @@ impl TabularRecordReader {
         Self::normalize_scientific_integer_string(trimmed).unwrap_or_else(|| trimmed.to_owned())
     }
 
+    /// 只改写能解析为整数的科学计数文本。带小数的价格等交给字段自己的解析规则。
     fn normalize_scientific_integer_string(s: &str) -> Option<String> {
         if !s.contains(['E', 'e']) {
             return None;
@@ -287,6 +291,7 @@ mod tests {
 
     use super::TabularRecordReader;
 
+    /// 大整数单元格按普通十进制输出，便于保留编号。
     #[test]
     fn large_integer_float_formatted_without_scientific_notation() {
         // 模拟产品账号/订单号等 12 位整数值
@@ -300,6 +305,7 @@ mod tests {
         assert_eq!(result, "100");
     }
 
+    /// 价格等有小数的浮点值不能被整数路径截断。
     #[test]
     fn fraction_float_keeps_decimal() {
         let cell = Data::Float(3.25);
@@ -307,6 +313,7 @@ mod tests {
         assert_eq!(result, "3.25");
     }
 
+    /// 科学计数法表示的整数文本应展开。
     #[test]
     fn string_scientific_notation_integer_normalized() {
         let cell = Data::String("2.40599E+11".to_string());
@@ -314,6 +321,7 @@ mod tests {
         assert_eq!(result, "240599000000");
     }
 
+    /// 普通文本不应经过数字重写。
     #[test]
     fn string_without_scientific_notation_passes_through() {
         let cell = Data::String("240599141221".to_string());
@@ -321,6 +329,7 @@ mod tests {
         assert_eq!(result, "240599141221");
     }
 
+    /// 科学计数法带非零小数时保留原文。
     #[test]
     fn string_scientific_fraction_passes_through() {
         let cell = Data::String("1.5E+2".to_string());

@@ -18,7 +18,8 @@ use crate::{
 use crate::runtime::reader::tabular::TabularRecordReader;
 
 impl Fields<'_> {
-    /// Borrow the source, default or matched capture until a record needs ownership.
+    /// 先取源单元格，空值再用默认文本，最后执行提取正则。优先第一捕获组，
+    /// 该组未参与匹配时用完整匹配。未命中或结果为空返回缺失，不再重试默认值。
     pub(super) fn resolve<'a>(&'a self, spec: &'a FieldSpec) -> Option<&'a str> {
         let value = self.get(spec.column_name()).or_else(|| {
             spec.default_value()
@@ -39,10 +40,12 @@ impl Fields<'_> {
         (!matched.is_empty()).then_some(matched)
     }
 
+    /// 仅在填入源记录时复制文本，提取过程一直借用单元格或配置。
     pub(super) fn text(&self, spec: &Option<FieldSpec>) -> Option<String> {
         self.resolve(spec.as_ref()?).map(str::to_owned)
     }
 
+    /// 依照预绑定顺序选第一个非空值，适用于同一含义有多种常用列名的情况。
     pub(super) fn first(&self, indices: &[usize]) -> Option<String> {
         indices
             .iter()
@@ -50,6 +53,7 @@ impl Fields<'_> {
             .map(str::to_owned)
     }
 
+    /// 没配置或没提取到值时返回空。有文本却不能精确解析时返回带列名的错误，避免误当零。
     pub(super) fn decimal(&self, spec: &Option<FieldSpec>) -> ImporterResult<Option<Decimal>> {
         let Some(spec) = spec else { return Ok(None) };
         self.resolve(spec)
@@ -65,8 +69,8 @@ impl Fields<'_> {
     }
 }
 
-// Only the fixed-width forms covered by the built-in formats qualify.
-// Leave custom field order, fractional times and leap seconds to chrono.
+/// 快速解析固定宽度的年月日和可选时分秒。数字组合仍交给 chrono 检查日历合法性，
+/// 自定义顺序、小数秒或闰秒等情况继续尝试通用格式。
 fn standard_date(value: &str) -> Option<(NaiveDate, Option<NaiveTime>)> {
     let b = value.as_bytes();
     if !matches!(b.len(), 10 | 19) || !matches!(b[4], b'-' | b'/') || b[7] != b[4] {
@@ -89,7 +93,7 @@ fn standard_date(value: &str) -> Option<(NaiveDate, Option<NaiveTime>)> {
 }
 
 impl TabularRecordReader {
-    /// Keep execution time when present.
+    /// 解析显式日期列并保留成交时间。严格模式拒绝有值却读不出的日期，普通模式可继续找备用列。
     pub(super) fn map_date(
         &self,
         fields: &Fields<'_>,
@@ -134,6 +138,7 @@ impl TabularRecordReader {
             "%Y/%m/%d %H:%M:%S",
             "%Y-%m-%d %H:%M",
         ];
+        // 只有格式顺序不影响年月日含义时才走快捷路径，避免抢先解释用户指定的日月顺序。
         if formats
             .iter()
             .all(|fmt| common.contains(&fmt.as_str()) || fmt == "%Y/%m/%d %H:%M")
@@ -161,6 +166,7 @@ mod tests {
     use super::*;
     use crate::model::mapping::field_mapping::FieldMapping;
 
+    /// 对照通用日期解析器，同时保证显式日月顺序优先。
     #[test]
     fn standard_dates_match_chrono_and_custom_order_takes_precedence() {
         let reader = TabularRecordReader::new(Default::default(), 0, true, true);
@@ -178,7 +184,7 @@ mod tests {
             "2026-01-01 10:2x:20",
             "2026-01-01 10:20:30",
         ] {
-            // The unmatched custom format forces the general parser.
+            // 特意加入不命中的自定义格式，强制走通用解析路径，核对它和快捷路径的结果。
             let mut formats = default.date_formats.clone();
             formats.insert(0, "custom-%Y-%m-%d".into());
             assert_eq!(

@@ -2,11 +2,14 @@
 //!
 //! 本模块定义了账单导入的统一供应商契约 [`Provider`]。
 //! 该契约将导入过程拆分为两个阶段：
-//! 1. `parse`: 输入文件 -> 标准化 [`RawRecord`](crate::model::data::raw_record::RawRecord) 列表。
-//! 2. `transform`: `RawRecord` -> 领域交易 [`Transaction`](crate::model::transaction::Transaction)。
+//! 1. `parse`: 输入文件 -> 标准化 [`RawRecord`] 列表。
+//! 2. `transform`: `RawRecord` -> 领域交易 [`Transaction`]。
 //!
 //! 大多数供应商基于表格文件（CSV/XLSX），可直接调用 [`parse_tabular_source`]
 //! 完成 `parse` 阶段的读取与字段映射。
+//!
+//! 库调用 [`Provider::parse`] 会收集整份记录。命令行直接在预检好的表格读取器上逐行转换。
+//! 只覆盖 `parse` 不会改变命令行的读取行为。两种入口共用的业务判断应放在 `transform` 中。
 //!
 //! # 示例
 //! ```rust,no_run
@@ -141,6 +144,9 @@ pub trait Provider: Send + Sync {
 
     /// 将一条标准化原始记录转换为一笔 Beancount 交易。
     ///
+    /// 成功只说明本行已生成分录。卖出和分拆还需结合其他交易才能结算成本，
+    /// 跨期匹配应交给 [`crate::runtime::run`] 处理。
+    ///
     /// # 参数
     /// - `record`: 由 `parse` 阶段产出的单条标准记录。
     /// - `rule_engine`: 规则引擎，可用于账户、元数据与忽略策略决策。
@@ -149,7 +155,7 @@ pub trait Provider: Send + Sync {
     /// # 返回值
     /// - `Ok(Some(Transaction))`: 成功生成交易。
     /// - `Ok(None)`: 记录被有意忽略（例如命中 `ignore: true` 规则）。
-    /// - `Err(_)`: 转换过程出现不可恢复错误。
+    /// - `Err(_)` 表示这一行无法转换，由上层根据严格度决定是否继续。
     ///
     /// # 示例
     /// ```rust

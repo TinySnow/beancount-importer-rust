@@ -136,7 +136,7 @@ rules:
 | 字段类型 | 合并方式 |
 |---|---|
 | `debit/credit_account`、`narration`、`payee`、`flag` | 后命中**覆盖**先命中 |
-| `tags`、`links` | **追加**（不重复） |
+| `tags`、`links` | **按命中顺序追加**（保留重复项） |
 | `metadata` | key 级合并，后 key 覆盖先 key |
 | `ignore` | 一旦 true 不变 |
 | `terminal` | 命中后**停止**所有后续规则 |
@@ -348,6 +348,12 @@ grep "Expenses:Food" alipay.bean | wc -l
 ```
 
 ## 文档
+
+想跟着一笔交易读源码，可以先看 [库入口](src/lib.rs) 和 [逐行转换流程](src/runtime/pipeline.rs)。
+排查金额或方向时从 [源列映射](src/runtime/reader/tabular/mapping/mapper/record_mapper.rs) 开始。
+想知道卖出扣了哪批持仓，可以接着读 [批次匹配](src/runtime/inventory/lot_matcher.rs) 和 [收益计算](src/runtime/pnl.rs)。
+
+运行 `cargo doc --locked --no-deps --document-private-items --open` 可在本地查看中文函数说明和内部模块文档。
 
 - **[REFACTOR.md](REFACTOR.md)** — 性能基线、账单回放、兼容性变化和后续设计
 

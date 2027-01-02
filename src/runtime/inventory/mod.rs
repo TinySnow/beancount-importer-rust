@@ -1,12 +1,10 @@
-//! 运行期库存模块。
+//! 同一账户里先买的证券先卖出，这就是先进先出（FIFO）。一次买入留下的一批份额称为 lot。
 //!
-//! 该模块用于在导入阶段维护证券/商品库存（lot）状态，并为卖出分录补全可确定的成本信息。
+//! 例如先买 2 份、每份 10 元，再买 1 份、每份 16 元。卖出 2.5 份时要写两条持仓过账，
+//! 第一条用掉 2 份，第二条用掉 0.5 份，总成本为 28 元。剩下的 0.5 份仍按每份 16 元记。
 //!
-//! 核心规则：
-//! - 按 `(账户, 商品)` 维度维护库存 lot；
-//! - 买入分录会注册为可消费 lot；
-//! - 卖出分录按 FIFO 消费库存，并在可匹配时拆分为带明确成本的分录；
-//! - 可从 seed 文件预加载跨期库存状态（[`seed`] 子模块）。
+//! 库存按“账户与商品”分开，同一只证券在不同账户的买入不能互相抵销。
+//! 每个任务从历史文件重建自己的期初库存，未提供历史文件时仍可匹配当期买入。
 //!
 //! # 模块结构
 //! - [`lot_matcher`]：核心 FIFO lot 匹配算法；
@@ -46,8 +44,9 @@ pub(super) struct InventoryLot {
 pub(crate) struct InventoryState {
     /// 按 `(账户, 商品)` 分组的库存 lot 队列。
     lots: HashMap<(String, String), lot_matcher::Lots>,
-    // No inventory diagnostics for an import rejected during transformation.
+    /// 本次调用尚未完全匹配的过账数。流水线逐笔取走，在整份账单转换成功后才告警。
     pub(super) unmatched: usize,
+    /// 历史中未完全匹配的过账位置，依次为排序后的文件序号和物理行号，都从 1 开始。
     pub(super) unmatched_seeds: Vec<(usize, usize)>,
 }
 

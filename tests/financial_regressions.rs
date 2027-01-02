@@ -1,4 +1,8 @@
-//! Exercise the public binary, including its release mappings and filesystem effects.
+//! 直接运行命令行程序，检查从读取、记账到文件提交的完整结果。
+//!
+//! 每个用例在独立目录里放置合成账单和配置。跨期用例会把上期真正写出的文本交给下期，
+//! 这样才能发现只在日期回读、金额格式化或批次顺序上出现的错误。
+//! 失败用例还检查旧文件、标准输出和诊断，防止返回了错误却已产生不可撤回的副作用。
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -8,6 +12,7 @@ use std::{
 
 struct Case(PathBuf);
 impl Case {
+    /// 用进程号和递增序号分隔并行用例，避免同名账本和临时文件互相干扰。
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -18,12 +23,15 @@ impl Case {
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
+    /// 把配置、源表或历史账本写进本用例的目录。
     fn put(&self, file: &str, value: &str) {
         fs::write(self.0.join(file), value).unwrap();
     }
+    /// 读回目标文件，用于核对导入结果或确认失败后仍是旧内容。
     fn ledger(&self) -> String {
         fs::read_to_string(self.0.join("out.bean")).unwrap()
     }
+    /// 启动 Cargo 编译出的真实命令行程序，隔离当前目录并分别捕获两个输出流。
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_beancount-importer-rust"))
             .args(args)
@@ -31,11 +39,13 @@ impl Case {
             .output()
             .unwrap()
     }
+    /// 用约定的源表名和输出名发起一次严格导入。
     fn import(&self, provider: &str) -> Output {
         self.run(&[
             "-p", provider, "-s", "rows.csv", "-o", "out.bean", "--strict",
         ])
     }
+    /// 失败时同时核对报错原因、旧文件和临时文件，防止只返回非零状态却已经覆盖账本。
     fn expect_error(&self, result: Output, text: &str) {
         let err = String::from_utf8_lossy(&result.stderr);
         assert!(
@@ -47,10 +57,12 @@ impl Case {
     }
 }
 impl Drop for Case {
+    /// 释放本用例创建的目录，避免下一次运行读到旧文件。
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+/// 检查真实进程的退出状态，失败时显示合成用例的诊断。
 fn success(result: Output) {
     assert!(
         result.status.success(),
@@ -59,10 +71,11 @@ fn success(result: Output) {
     );
 }
 
+/// 工行必须使用记账金额。两侧同时非零时不能选择其中一侧继续。
 #[test]
 fn icbc_debits_the_booked_amount_and_refuses_ambiguous_debits() {
     let case = Case::new();
-    // No custom mapping. This exercises the embedded production template.
+    // 不传自定义映射，直接检查程序内嵌的发布模板。
     let header = "交易日期,对方户名,交易场所,交易金额(支出),交易币种,记账金额(支出),记账金额(收入),记账币种\n";
     case.put(
         "rows.csv",
@@ -83,6 +96,7 @@ fn icbc_debits_the_booked_amount_and_refuses_ambiguous_debits() {
 const TRADES: &str = "date: day\ntransaction_type: side\nsymbol: symbol\nquantity: units\nunit_price: price\nreference: id\nfee: fee\ncurrency: ccy\n";
 const HEADER: &str = "day,side,symbol,units,price,id,fee,ccy\n";
 
+/// 即使没有历史文件，也要按源成交时间匹配当期买入，并纳入手续费。
 #[test]
 fn same_day_fifo_uses_source_times_and_fees_without_any_seed() {
     let case = Case::new();
@@ -104,6 +118,7 @@ fn same_day_fifo_uses_source_times_and_fees_without_any_seed() {
     }
 }
 
+/// 乱序和重复指定的历史路径不能重复入库，成本币种也不能混算。
 #[test]
 fn seed_order_duplicates_and_currency_mismatch_do_not_corrupt_basis() {
     let case = Case::new();
@@ -146,6 +161,7 @@ fn seed_order_duplicates_and_currency_mismatch_do_not_corrupt_basis() {
     case.expect_error(case.import("futu"), "absent.bean");
 }
 
+/// 单文件和批量导入遇到无效数值或溢出时，都不能替换已有账本。
 #[test]
 fn bad_values_and_overflow_cannot_replace_a_valid_ledger_even_in_batch() {
     let case = Case::new();
@@ -173,6 +189,7 @@ fn bad_values_and_overflow_cannot_replace_a_valid_ledger_even_in_batch() {
     }
 }
 
+/// 明确写出的 false 和两位小数要覆盖全局设置，输入引号仍属于数据。
 #[test]
 fn explicit_false_and_two_override_global_defaults_and_quotes_stay_data() {
     let case = Case::new();
@@ -214,6 +231,7 @@ fn explicit_false_and_two_override_global_defaults_and_quotes_stay_data() {
     );
 }
 
+/// 用合成工作簿检查内嵌映射，并让后一项配置出错，核对整批尚未提交。
 #[test]
 fn legacy_yinhe_xlsx_batch_uses_embedded_mapping_and_preflights_all_configs() {
     let case = Case::new();
@@ -260,6 +278,7 @@ rules:
     case.expect_error(case.run(&args), "task=2/2");
 }
 
+/// 全部被忽略也要保留旧账本，避免空结果抹掉上期文件。
 #[test]
 fn ignoring_every_row_never_truncates_a_ledger() {
     let case = Case::new();
@@ -274,6 +293,7 @@ fn ignoring_every_row_never_truncates_a_ledger() {
     case.expect_error(case.import("alipay"), "ignored=1");
 }
 
+/// 映射用到的重名列会产生歧义，未引用的重复列只应告警。
 #[test]
 fn duplicate_headers_only_block_ambiguous_fields() {
     let case = Case::new();
@@ -290,6 +310,7 @@ fn duplicate_headers_only_block_ambiguous_fields() {
     }
 }
 
+/// 源业务描述仍供规则匹配，借贷方向由分列金额决定。
 #[test]
 fn business_type_and_cash_direction_are_independent() {
     let case = Case::new();
@@ -318,6 +339,7 @@ rules:
     assert!(ledger.contains("Income:Refund  -20.00 CNY"), "{ledger}");
 }
 
+/// 可选捕获组未出现时，后面的占位符仍沿用原编号。
 #[test]
 fn unmatched_optional_regex_capture_keeps_the_following_group_number() {
     let case = Case::new();
@@ -336,6 +358,7 @@ rules:
     assert!(case.ledger().contains("[][foo]"));
 }
 
+/// 工作表找不到表头时应指向映射问题，不能报告导入成功。
 #[test]
 fn spreadsheet_without_matching_headers_reports_the_mapping_problem() {
     let case = Case::new();
@@ -361,6 +384,7 @@ fn spreadsheet_without_matching_headers_reports_the_mapping_problem() {
     );
 }
 
+/// 有交易日期的 Total 商户不能被认作汇总行。
 #[test]
 fn a_merchant_named_total_is_still_a_transaction() {
     let case = Case::new();
@@ -379,6 +403,7 @@ fn a_merchant_named_total_is_still_a_transaction() {
     assert!(!ledger.contains("  6.00 CNY"));
 }
 
+/// 货币最低显示位数不能把微小证券份额显示为零。
 #[test]
 fn fractional_shares_are_never_rounded_to_zero_by_currency_precision() {
     let case = Case::new();
@@ -394,6 +419,7 @@ fn fractional_shares_are_never_rounded_to_zero_by_currency_precision() {
     assert!(ledger.contains("grossPnl: 1"));
 }
 
+/// 第一个任务也不能覆盖后续任务经回退才找到的配置、映射和历史输入。
 #[test]
 fn batch_reserves_all_effective_inputs_before_first_commit() {
     let case = Case::new();
@@ -423,6 +449,7 @@ fn batch_reserves_all_effective_inputs_before_first_commit() {
     }
 }
 
+/// 后来任务拼错严格模式字段时，整批应在写出前拒绝。
 #[test]
 fn typo_in_later_task_cannot_silently_disable_strict_mode() {
     let case = Case::new();
@@ -433,6 +460,7 @@ fn typo_in_later_task_cannot_silently_disable_strict_mode() {
     case.expect_error(case.run(&["--batch", "batch.yml"]), "strcit");
 }
 
+/// 极端序列日期应可控失败，接近午夜的秒数进位必须连同日期处理。
 #[test]
 fn extreme_dates_and_midnight_carry_do_not_abort_or_shift_trades() {
     let case = Case::new();
@@ -446,6 +474,7 @@ fn extreme_dates_and_midnight_carry_do_not_abort_or_shift_trades() {
     assert!(case.ledger().contains("2026-03-07 *"));
 }
 
+/// 末项正则错误和显式配置缺失都要在首次提交前发现。
 #[test]
 fn invalid_mapping_in_last_task_and_explicit_missing_config_reject_before_commit() {
     let case = Case::new();
@@ -475,6 +504,7 @@ fn invalid_mapping_in_last_task_and_explicit_missing_config_reject_before_commit
     );
 }
 
+/// 已指定成本的买入批次不能重复消耗，坏成本也不能降级成任意匹配。
 #[test]
 fn priced_seed_cannot_be_spent_twice_or_parse_a_broken_cost_as_fifo() {
     let case = Case::new();
@@ -506,6 +536,7 @@ const ALIPAY_FLOW: &str = "流水号,时间,名称,备注,收入,支出,账户�
 const CCB_SIGNED: &str =
     "序号,摘要,币别,钞汇,交易日期,交易金额,账户余额,交易地点/附言,对方账号与户名";
 
+/// 核对旧版资金流水的分列方向，允许省略最后的资金渠道而不放宽其他缺列。
 #[test]
 fn legacy_alipay_uses_balance_flow_and_only_the_last_channel_is_optional() {
     let case = Case::new();
@@ -545,6 +576,7 @@ fn legacy_alipay_uses_balance_flow_and_only_the_last_channel_is_optional() {
     case.expect_error(case.import("alipay"), "成功退款");
 }
 
+/// 建行旧表的有符号金额有专门方向约定，显式映射仍应优先。
 #[test]
 fn legacy_ccb_uses_signed_booked_amount_and_preserves_explicit_mappings() {
     let case = Case::new();
@@ -592,6 +624,7 @@ fn legacy_ccb_uses_signed_booked_amount_and_preserves_explicit_mappings() {
     case.expect_error(case.import("ccb"), "zero");
 }
 
+/// 引号内换行要计入物理行号，文件尾错误不能留下半份输出。
 #[test]
 fn csv_stream_preserves_multiline_positions_and_never_commits_a_bad_tail() {
     let case = Case::new();
@@ -613,7 +646,7 @@ fn csv_stream_preserves_multiline_positions_and_never_commits_a_bad_tail() {
     let windows = format!("{prefix}2026-03-01,invalid,other\n").replace('\n', "\r\n");
     case.put("rows.csv", &windows);
     case.expect_error(case.import("alipay"), "line 5");
-    // Stop the public row visitor on the first row, before the bad amount.
+    // 让回调在第一行就停止，后面的坏金额不应盖过这次主动中止。
     use beancount_importer_rust::{
         error::ImporterError, runtime::reader::tabular::TabularRecordReader,
     };
@@ -634,6 +667,7 @@ fn csv_stream_preserves_multiline_positions_and_never_commits_a_bad_tail() {
     case.expect_error(case.import("alipay"), "cannot decode");
 }
 
+/// 先放大量 ASCII，再让旧编码多字节字符横跨缓冲边界，检查解码状态衔接。
 #[test]
 fn late_legacy_character_crosses_buffer_after_ascii_preamble() {
     let case = Case::new();
@@ -651,6 +685,7 @@ fn late_legacy_character_crosses_buffer_after_ascii_preamble() {
     assert_eq!(case.ledger().matches(" * ").count(), 1);
 }
 
+/// 位置列按第一条非空记录定宽，读取失败不能当成正常结束。
 #[test]
 fn positional_stream_checks_first_nonempty_width_and_fails_on_io_errors() {
     let case = Case::new();
@@ -668,6 +703,7 @@ fn positional_stream_checks_first_nonempty_width_and_fails_on_io_errors() {
     );
 }
 
+/// 成交时间相同时沿用原始顺序，订单号和规则改写的展示字段不能重排库存。
 #[test]
 fn same_timestamp_fifo_preserves_input_order_despite_rule_metadata_and_ids() {
     let case = Case::new();
@@ -694,6 +730,7 @@ fn same_timestamp_fifo_preserves_input_order_despite_rule_metadata_and_ids() {
     assert!(ledger.contains("grossPnl: 14\n") && ledger.contains("grossPnl: 13\n"));
 }
 
+/// 后续交易失败时不应提前打印待核对的持仓告警或部分正文。
 #[test]
 fn failed_trade_batch_never_publishes_pending_inventory_warnings_or_stdout() {
     let case = Case::new();
@@ -715,6 +752,7 @@ fn failed_trade_batch_never_publishes_pending_inventory_warnings_or_stdout() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("unmatched=1"));
 }
 
+/// 覆盖现金流同键相邻、同键分散和缺键，最后一笔才出现的账户也要进入文件头。
 #[test]
 fn cash_sort_handles_adjacent_and_separate_ties_missing_keys_and_late_directives() {
     let case = Case::new();
@@ -753,13 +791,14 @@ fn cash_sort_handles_adjacent_and_separate_ties_missing_keys_and_late_directives
     assert!(!ledger.contains("\n\n\n") && !ledger.ends_with("\n\n"));
 }
 
+/// 用带过期范围声明的稀疏工作表检查真实坐标和回调次数。
 #[test]
 fn sparse_workbook_keeps_physical_coordinates_and_visits_each_row_once() {
     use beancount_importer_rust::{
         error::ImporterError, runtime::reader::tabular::TabularRecordReader,
     };
     let path = Path::new("tests/fixtures/sparse.xlsx");
-    // B3:F3 header, data at 7 and 12, stale A1:B1 dimension, last row extends to H.
+    // 表头在 B3 到 F3，数据在第 7、12 行。声明范围仍是 A1 到 B1，实际末行延伸到 H。
     for (skip, header, mapping) in [
         (0, true, "date: day\namount: value\npayee: shop"),
         (6, true, "date: day\namount: value\npayee: shop"),
@@ -797,6 +836,7 @@ fn sparse_workbook_keeps_physical_coordinates_and_visits_each_row_once() {
     }
 }
 
+/// 先发生的转账也属于本期，截止日不能拖到第一笔证券买卖。
 #[test]
 fn a_transfer_before_the_first_trade_sets_the_history_cutoff() {
     let case = Case::new();
@@ -820,6 +860,7 @@ fn a_transfer_before_the_first_trade_sets_the_history_cutoff() {
     assert!(ledger.contains("-1.00 XYZ {}") && !ledger.contains("grossPnl:"));
 }
 
+/// 从实际账本文本取回指定数字，让验证覆盖写出精度。
 fn ledger_number(ledger: &str, key: &str) -> rust_decimal::Decimal {
     let raw = ledger
         .lines()
@@ -830,6 +871,7 @@ fn ledger_number(ledger: &str, key: &str) -> rust_decimal::Decimal {
 
 const SPLIT_MAP: &str = "date: day\ntransaction_type: side\nsymbol: symbol\nquantity: units\nunit_price: price\ncurrency: ccy\nextra_fields: {position: after, netPnl: display}\n";
 const SPLIT_HEADER: &str = "day,side,symbol,units,price,ccy,after,display\n";
+/// 为多期回放配置同一套分拆字段，便于只改变各期输入。
 fn split_case(seed: &str) -> Case {
     let c = Case::new();
     c.put("out.bean", "previous ledger");
@@ -842,6 +884,7 @@ fn split_case(seed: &str) -> Case {
     c
 }
 
+/// 跨三次导入核对分拆总成本，注入的展示值不得改变库存。
 #[test]
 fn phase4_split_basis_survives_three_imports_and_display_injection() {
     let c = split_case("");
@@ -891,6 +934,7 @@ fn phase4_split_basis_survives_three_imports_and_display_injection() {
 
 const BASIS: &str = "2026-01-01 * \"buy\"\n  Assets:Investments  1 XYZ {10 USD}\n";
 
+/// 即便展示字段给出成本，也不能替代缺少的新份额数量。
 #[test]
 fn phase4_split_refuses_missing_quantity_even_with_display_cost() {
     let c = split_case(BASIS);
@@ -903,6 +947,7 @@ fn phase4_split_refuses_missing_quantity_even_with_display_cost() {
     }
 }
 
+/// 分拆不得凭空补足旧持仓，也不能把不同币种的成本相加。
 #[test]
 fn phase4_split_cannot_mint_missing_inventory_or_mix_currencies() {
     let c = split_case(BASIS);
@@ -929,6 +974,7 @@ fn phase4_split_cannot_mint_missing_inventory_or_mix_currencies() {
     c.expect_error(c.import("futu"), "FIFO");
 }
 
+/// 声明总成本是核对条件，即使写的是零也不能跳过比较。
 #[test]
 fn phase4_declared_split_basis_is_a_check_including_zero() {
     let c = split_case(BASIS);
@@ -972,6 +1018,7 @@ fn phase4_declared_split_basis_is_a_check_including_zero() {
     assert!(c.ledger().contains("grossPnl: 6\n"));
 }
 
+/// 分摊循环小数后再从账本回读，检查每一位成本均被保留。
 #[test]
 fn phase4_recurring_split_price_conserves_every_decimal_on_replay() {
     use rust_decimal::Decimal;
@@ -1003,6 +1050,7 @@ fn phase4_recurring_split_price_conserves_every_decimal_on_replay() {
     assert_eq!(ledger_number(&ledger, "netPnl: "), Decimal::TWO);
 }
 
+/// 卖出未完全结算时不应保留规则伪造的损益。
 #[test]
 fn phase4_unresolved_sale_does_not_publish_forged_financial_metadata() {
     let c = split_case("");
@@ -1022,6 +1070,7 @@ fn phase4_unresolved_sale_does_not_publish_forged_financial_metadata() {
     );
 }
 
+/// 显式零费用必须保留，不能靠账户名称猜它是否存在。
 #[test]
 fn phase4_explicit_zero_fees_are_not_missing_and_fee_account_is_not_evidence() {
     let c = split_case(BASIS);
@@ -1048,6 +1097,7 @@ fn phase4_explicit_zero_fees_are_not_missing_and_fee_account_is_not_evidence() {
     }
 }
 
+/// 同一行的别名同值可以合并，冲突要能定位到原行。
 #[test]
 fn phase4_aliases_agree_or_fail_at_the_source_line() {
     let c = split_case("");
@@ -1074,6 +1124,7 @@ fn phase4_aliases_agree_or_fail_at_the_source_line() {
     assert_eq!(c.ledger().matches("orderId:").count(), 1);
 }
 
+/// 单条规则中的展示别名冲突要在整批配置预检阶段发现。
 #[test]
 fn phase4_rule_alias_conflict_is_caught_before_batch_writes() {
     let c = split_case("");
@@ -1084,6 +1135,7 @@ fn phase4_rule_alias_conflict_is_caught_before_batch_writes() {
     c.expect_error(c.run(&["--batch", "batch.yml", "--strict"]), "conflict");
 }
 
+/// 加前缀写出的持仓在下一期仍应能按相同账户匹配。
 #[test]
 fn phase4_inventory_replay_respects_output_account_prefix() {
     let c = split_case("");
@@ -1105,6 +1157,7 @@ fn phase4_inventory_replay_respects_output_account_prefix() {
     );
 }
 
+/// 分红费用溢出或持仓扣减丢失精度都必须显式失败。
 #[test]
 fn phase4_extreme_income_fees_and_lossy_lot_debits_are_errors() {
     let c = split_case("");
@@ -1129,6 +1182,7 @@ fn phase4_extreme_income_fees_and_lossy_lot_debits_are_errors() {
     c.expect_error(c.import("futu"), "inventory");
 }
 
+/// 区分回购和购回用语，空白方向只有非零现金才能辅助判断。
 #[test]
 fn repo_maturity_is_not_a_conflicting_side_and_empty_direction_needs_cash() {
     let c = split_case("");
@@ -1157,6 +1211,7 @@ fn repo_maturity_is_not_a_conflicting_side_and_empty_direction_needs_cash() {
     c.expect_error(c.import("futu"), "Cannot determine");
 }
 
+/// 委托日或成交时刻互相矛盾时必须在排序和扣库存之前拒绝。
 #[test]
 fn conflicting_trade_time_and_date_aliases_fail_before_fifo() {
     let c = split_case("");
@@ -1170,6 +1225,7 @@ fn conflicting_trade_time_and_date_aliases_fail_before_fifo() {
     }
 }
 
+/// 规则改写和空扩展格不能改变源参考号的排序作用。
 #[test]
 fn source_order_survives_cash_display_overrides_and_blank_extra_cells() {
     let c = split_case("");
@@ -1185,6 +1241,7 @@ fn source_order_survives_cash_display_overrides_and_blank_extra_cells() {
     assert!(!ledger.contains("hidden") && ledger.contains("orderId: \"0\""));
 }
 
+/// 即使输入文件打不开，公共读取器也应先指出非法配置。
 #[test]
 fn public_reader_checks_delimiter_and_mapping_before_opening_source() {
     use beancount_importer_rust::{
@@ -1212,6 +1269,7 @@ fn public_reader_checks_delimiter_and_mapping_before_opening_source() {
     }
 }
 
+/// 分数份额和历史输入失败的边界场景不能破坏旧账本。
 #[test]
 fn split_fractions_and_failed_seed_validation_never_replace_output() {
     let c = split_case(&BASIS.replace("1 XYZ", "0.75 XYZ"));
@@ -1231,6 +1289,7 @@ fn split_fractions_and_failed_seed_validation_never_replace_output() {
     c.expect_error(c.import("futu"), "invalid cost");
 }
 
+/// 公共写出器应先发现尚未补成本的分拆，连文件头也不能提前发出。
 #[test]
 fn library_writer_rejects_an_unsettled_split_before_any_bytes() {
     use beancount_importer_rust::{
@@ -1276,6 +1335,7 @@ fn library_writer_rejects_an_unsettled_split_before_any_bytes() {
     assert!(output.is_empty());
 }
 
+/// 共享预检结果时任务仍要分别确定期初截止日和可用持仓。
 #[test]
 fn phase5_shared_batch_plans_do_not_share_positions_or_cutoffs() {
     let c = Case::new();
@@ -1307,6 +1367,7 @@ fn phase5_shared_batch_plans_do_not_share_positions_or_cutoffs() {
     assert_eq!(ledger.matches("2026-02-01 *").count(), 2);
 }
 
+/// 不同配置、映射、全局文件或严格度不得误用同一份读取计划。
 #[test]
 fn phase5_batch_options_distinguish_config_mapping_global_and_strictness() {
     let c = Case::new();
@@ -1343,6 +1404,7 @@ fn phase5_batch_options_distinguish_config_mapping_global_and_strictness() {
     c.expect_error(c.run(&["--batch", "batch.yml"]), "task=2/2");
 }
 
+/// 短行不能继承上行尾值，候选列中第一个空值也不应阻止继续查找。
 #[test]
 fn phase5_csv_reuse_clears_missing_values_and_respects_fallback_priority() {
     let c = Case::new();
@@ -1372,6 +1434,7 @@ fn phase5_csv_reuse_clears_missing_values_and_respects_fallback_priority() {
     }
 }
 
+/// 正文已经转存时末行仍可能映射失败，标准输出和原文件都须保持完整。
 #[test]
 fn late_map_failure_after_spill_preserves_stdout_and_previous_file() {
     let case = Case::new();
@@ -1392,6 +1455,7 @@ fn late_map_failure_after_spill_preserves_stdout_and_previous_file() {
     case.expect_error(case.import("alipay"), "line 102");
 }
 
+/// 临时目录不可用时小账单仍能在内存处理，大账单失败要保留原文件。
 #[cfg(unix)]
 #[test]
 fn inaccessible_spool_only_blocks_large_tasks_and_never_replaces_a_file() {
@@ -1421,6 +1485,7 @@ fn inaccessible_spool_only_blocks_large_tasks_and_never_replaces_a_file() {
     }
 }
 
+/// 比较连续导入与跨四期回放的部分卖出、清仓及超卖，独立复核成本之和与现金净额。
 #[test]
 fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
     use rust_decimal::Decimal;
@@ -1454,7 +1519,7 @@ fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
         history.push('\n');
         ledgers.push(ledger);
     }
-    // Ignore per-file directives and separators only.
+    // 分期文件各有指令和分隔空行，只排除这些差异，交易正文仍逐字节核对。
     let body = |s: &str| {
         s.lines()
             .filter(|l| !l.is_empty() && !l.contains(" commodity ") && !l.contains(" open "))
@@ -1463,7 +1528,7 @@ fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
     };
     assert_eq!(body(&history), body(&continuous));
     // 36 / 7 leaves six high ticks and one low tick at 27 places.
-    // Compare the written values as integer ticks, independently of Decimal arithmetic.
+    // 按最小小数单位把写出的数字转为整数核对，避免用被测的十进制算法验证它自己。
     let low = 5_142_857_142_857_142_857_142_857_142_i128;
     let scale = 10_i128.pow(27);
     let lots = |ledger: &str| {
@@ -1502,7 +1567,7 @@ fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
         assert_eq!(ledger_number(ledger, "feeTotal: "), fee);
         assert_eq!(ledger_number(ledger, "netPnl: "), gross - fee);
     }
-    // Cash = -20.10 -16.20 +15.70 +44.60, including all four fees.
+    // 现金净额为 -20.10 -16.20 +15.70 +44.60，已经扣过四笔费用。
     let net: Decimal = continuous
         .lines()
         .filter_map(|l| l.trim().strip_prefix("netPnl: "))
@@ -1521,6 +1586,7 @@ fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
     assert!(c.ledger().contains("-1.00 XYZ {}") && !c.ledger().contains("Pnl:"));
 }
 
+/// 同名法币和证券要靠成本标记区分，补零后的大数也应能精确回读。
 #[test]
 fn phase7_replay_distinguishes_costed_ticker_from_cash_and_reads_padded_units() {
     let c = split_case("");
@@ -1541,6 +1607,7 @@ fn phase7_replay_distinguishes_costed_ticker_from_cash_and_reads_padded_units() 
     }
 }
 
+/// 成本或收益无法完整表示时应报错，不能悄悄抹掉最后一位。
 #[test]
 fn phase7_unrepresentable_sale_cannot_silently_round_basis_or_gain() {
     let c = split_case(&BASIS.replace("10 USD", "1 USD"));
@@ -1550,6 +1617,7 @@ fn phase7_unrepresentable_sale_cannot_silently_round_basis_or_gain() {
     }
 }
 
+/// 跨规则允许按顺序改写规范键，计算字段仍由结算结果决定。
 #[test]
 fn phase7_later_rules_override_aliases_but_cannot_forge_profit() {
     let c = split_case(BASIS);
@@ -1592,6 +1660,7 @@ rules:
     assert!(!ledger.contains("999") && !ledger.contains("777") && !ledger.contains("fake"));
 }
 
+/// 诊断只标出出错阶段和物理行，不能重复包装或泄露单元格内容。
 #[test]
 fn phase7_row_errors_report_one_stage_and_physical_line_without_cell_values() {
     let c = split_case(BASIS);
@@ -1635,6 +1704,7 @@ fn phase7_row_errors_report_one_stage_and_physical_line_without_cell_values() {
     }
 }
 
+/// 允许源表同时给出证券全称和用于展示的简称。
 #[test]
 fn phase7_security_short_name_is_an_explicit_display_override() {
     let c = split_case("");
@@ -1650,6 +1720,7 @@ fn phase7_security_short_name_is_an_explicit_display_override() {
     assert_eq!(ledger.matches("securityName:").count(), 2);
 }
 
+/// YAML 中完全重名的键也要检查，不能让反序列化覆盖掉矛盾值。
 #[test]
 fn phase7_duplicate_yaml_keys_cannot_discard_a_mapping_or_action() {
     let c = split_case("");
@@ -1670,6 +1741,7 @@ fn phase7_duplicate_yaml_keys_cannot_discard_a_mapping_or_action() {
     assert_eq!(c.ledger().matches("method: \"A\"").count(), 1);
 }
 
+/// 历史故障和未匹配告警要能按文件序号定位，且不回显持仓细节。
 #[test]
 fn phase7_seed_failures_and_warnings_are_scoped_and_redacted() {
     let c = split_case(
@@ -1720,6 +1792,7 @@ fn phase7_seed_failures_and_warnings_are_scoped_and_redacted() {
     success(result);
 }
 
+/// 普通模式跳过坏行时保留来源标识，避免把单元格内容写进警告。
 #[test]
 fn phase7_non_strict_mapping_warning_has_provider_without_echoing_the_cell() {
     let c = split_case("");

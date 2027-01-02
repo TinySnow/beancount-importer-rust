@@ -1,15 +1,17 @@
 //! 规则系统模型。
 //!
 //! 本模块定义导入规则的核心数据结构与执行组件，涵盖：
-//! - 条件表达（[`condition::Condition`] 与 [`condition_operator::ConditionOperator`]）
-//! - 条件组合方式（[`match_mode::MatchMode`]）
-//! - 规则动作与结果聚合（[`rule_action::RuleAction`]、[`match_result::MatchResult`]）
-//! - 匹配与执行引擎（[`matcher::Matcher`]、[`rule_engine::RuleEngine`]）
+//! - 条件表达（[`crate::model::rule::condition::Condition`] 与 [`crate::model::rule::condition_operator::ConditionOperator`]）
+//! - 条件组合方式（[`crate::model::rule::match_mode::MatchMode`]）
+//! - 规则动作与结果聚合（[`crate::model::rule::rule_action::RuleAction`]、[`crate::model::rule::match_result::MatchResult`]）
+//! - 匹配与执行引擎（[`crate::model::rule::matcher::Matcher`]、[`crate::model::rule::rule_engine::RuleEngine`]）
 //!
-//! 典型流程：
-//! 1. 构造 [`Rule`]（包含条件、匹配模式、动作、优先级）。
-//! 2. 通过 [`rule_engine::RuleEngine`] 对原始记录执行匹配。
-//! 3. 得到聚合后的 [`match_result::MatchResult`]，供后续记账映射阶段使用。
+//! 例如先用一条规则按支付方式选择贷方，再用另一条按消费类别选择借方。
+//! 每条规则都读取同一份源记录，后一条不会看到上一条改写的摘要或交易对方。
+//! 只有命中的动作会累积到结果里。
+//!
+//! 同一条件的多个字段只需任一命中。不同条件之间再按规则指定的方式组合。
+//! 全局规则先执行，供应商规则后执行。终止规则会停止整个序列，忽略标记则决定最后是否输出。
 //!
 //! # 示例
 //! ```rust

@@ -34,6 +34,7 @@ pub(crate) fn transform_cashflow_record(
     rule_engine: &RuleEngine,
     config: &ProviderConfig,
 ) -> ImporterResult<Option<Transaction>> {
+    // 先匹配再检查转换必填项。读取阶段就已拒绝的坏行不会走到这里。
     let mut match_result = rule_engine.match_for_import(&record, provider.name())?;
     if match_result.ignore {
         return Ok(None);
@@ -51,6 +52,7 @@ pub(crate) fn transform_cashflow_record(
         .take()
         .or(record.narration.take())
         .unwrap_or_else(|| "Unknown transaction".into());
+    // “退款”等业务类型仍可参与匹配。分列账单的实际借贷方向以非零金额所在列为准。
     let is_expense = match record.split_direction {
         Some(direction) => direction == CashflowDirection::Expense,
         None => infer_is_expense(record.transaction_type.as_deref(), amount),
@@ -77,6 +79,7 @@ pub(crate) fn transform_cashflow_record(
                 .unwrap_or("Income:Unknown"),
         )
     };
+    // 允许只指定一侧。另一侧保留刚按收支方向算出的默认账户。
     let debit = match_result.debit_account.as_deref().unwrap_or(debit);
     let credit = match_result.credit_account.as_deref().unwrap_or(credit);
     let tx = cash_transaction(date, narration, debit, credit, amount, currency);
@@ -97,6 +100,7 @@ mod tests {
     use super::transform_cashflow_record;
     use crate::providers::banks::ccb::CcbProvider;
 
+    /// 提取各条过账的单位，检查借贷两边是否一致。
     fn currencies(currency: Option<&str>, default: Option<&str>) -> Vec<String> {
         let mut record = RawRecord::new();
         record.date = NaiveDate::from_ymd_opt(2026, 3, 6);
@@ -124,21 +128,25 @@ mod tests {
             .collect()
     }
 
+    /// 源行的人民币别名应统一为 CNY。
     #[test]
     fn normalizes_rmb_currency_from_record_to_cny() {
         assert_eq!(currencies(Some("人民币"), None), ["CNY", "CNY"]);
     }
 
+    /// 缺少源币种时，对默认币种也做同样的规范化。
     #[test]
     fn normalizes_rmb_default_currency_when_record_currency_missing() {
         assert_eq!(currencies(None, Some("人民币")), ["CNY", "CNY"]);
     }
 
+    /// 美元中文名应保留美元含义，不能回退成人民币。
     #[test]
     fn normalizes_chinese_usd_label_to_usd() {
         assert_eq!(currencies(Some("美元"), None), ["USD", "USD"]);
     }
 
+    /// 有金额仍必须有日期，不能把坏行视为忽略。
     #[test]
     fn missing_date_with_amount_remains_a_conversion_error() {
         let mut record = RawRecord::new();

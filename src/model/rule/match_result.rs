@@ -2,7 +2,7 @@
 //!
 //! [`MatchResult`] 是规则引擎对单条记录执行后的聚合输出：
 //! - 标量字段（账户、摘要、标记等）采用“后命中覆盖先命中”策略
-//! - 集合字段（标签、链接）采用追加策略
+//! - 标签和链接按命中顺序追加，重复项也保留
 //! - 元数据采用键覆盖合并（后命中同名键覆盖前值）
 //! - `ignore` 为累积布尔位，一旦为 `true` 不再回退
 //!
@@ -84,6 +84,8 @@ impl MatchResult {
         self.metadata.extend(action.metadata.clone());
     }
 
+    /// 合并除元数据之外的动作。公共接口保留原键，导入路径按规则逐条规范化键，
+    /// 所以两条路径只共用标量、列表和忽略标记的处理。
     pub(super) fn apply_fields(&mut self, action: &RuleAction, captures: &[String]) {
         for (dest, input) in [
             (&mut self.debit_account, &action.debit_account),
@@ -102,6 +104,7 @@ impl MatchResult {
                 *dest = Some(substitute_captures(value, captures));
             }
         }
+        // 未提供的标记沿用上次命中值。追加项不去重，后续规则也不能撤销已有的忽略决定。
         self.flag = action.flag.or(self.flag);
         self.tags.extend_from_slice(&action.tags);
         self.links.extend_from_slice(&action.links);
@@ -109,6 +112,8 @@ impl MatchResult {
     }
 }
 
+/// 按从 1 开始的捕获组编号依次替换。未参与匹配的可选组占空位，
+/// 超出已有组数的占位符保留原样。这里不处理标签、链接或元数据。
 fn substitute_captures(s: &str, captures: &[String]) -> String {
     let mut result = s.to_string();
     for (i, cap) in captures.iter().enumerate() {

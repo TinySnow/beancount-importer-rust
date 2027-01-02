@@ -10,7 +10,8 @@
 //!   currency: "CNY"
 //! ```
 //!
-//! 该分组仅接受新格式字段，不再兼容历史平铺字段命名。
+//! 全局和供应商共用这组字段。可选值用于区分“此处没给，继续向上找”和“此处已指定”。
+//! 运行时使用的 `default_asset_account` 等字段由加载器填充，不能直接作为 YAML 的平铺键。
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,7 @@ pub struct CommonDefaultsConfig {
 }
 
 impl CommonDefaultsConfig {
+    /// 清理币种两端的空白，空串按未配置处理，以便继承上层默认值。
     pub(super) fn currency(&self) -> Option<String> {
         self.currency
             .as_deref()

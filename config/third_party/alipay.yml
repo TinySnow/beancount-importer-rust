@@ -1,5 +1,8 @@
+# 对应 mapping/third_party/alipay.yml。表头改名时先检查列映射，账户和分类规则在这里调整。
+# 资金流水和交易明细可能包含同一笔付款。同一账期只选一种导出，导入器不会凭流水号去重。
 name: "支付宝"
 
+# 普通支出借费用、贷资产，收入借资产、贷收入。规则只改一侧时，另一侧仍采用默认账户。
 default:
   asset_account: "Assets:Wallet:Alipay:Balance"
   expense_account: "Expenses:Unknown"
@@ -8,6 +11,7 @@ default:
 
 tabular_options:
   delimiter: ","
+  # 先允许列宽不同的文本行进入映射层，方便识别尾部说明。严格模式仍会检查不合要求的数据行。
   flexible: true
   encoding: "auto"
 
@@ -17,6 +21,8 @@ has_header_row: true
 
 output:
   date_format: "%Y-%m-%d"
+  # 这是最低显示位数。更精细的份额、金额和费用仍会保留有效数字。
   decimal_places: 2
 
+# 空列表表示没有本地规则，全局规则仍会执行。只修改分类时可先用一条已知流水核对借贷两侧。
 rules: []

@@ -1,4 +1,8 @@
-"""Linux CLI profiles. Check every output byte outside the timed interval."""
+"""在 Linux 上测量导入全程用时、阶段日志到达时间和峰值常驻内存。
+
+转换和渲染可能在逐行读取中完成。各阶段时间从同一起点累计，不能相加。
+生成合成文件、清点笔数和逐块对照字节都放在计时之外。
+"""
 import argparse
 import os
 from pathlib import Path
@@ -12,12 +16,13 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 
 def workbook(path, count):
-    """A real XLSX with shared strings, numeric cells and gaps, written one row at a time."""
+    """逐行生成真实 XLSX 结构，混用共享字符串、数字和空列，不在内存保留整张表。"""
     ns = "http://schemas.openxmlformats.org"
     main = f"{ns}/spreadsheetml/2006/main"
     rel = f"{ns}/officeDocument/2006/relationships"
 
     def relationships(*items):
+        """给压缩包内的部件分配关系编号，让工作簿能定位工作表和共享字符串表。"""
         return (f'<Relationships xmlns="{ns}/package/2006/relationships">' +
                 ''.join(f'<Relationship Id="rId{i}" Type="{rel}/{kind}" Target="{target}"/>'
                         for i, (kind, target) in enumerate(items, 1)) + '</Relationships>')
@@ -48,6 +53,7 @@ def workbook(path, count):
 
 
 def measure(binary, work, provider, source, output):
+    """启动一个导入进程，收集阶段耗时和峰值。出现未匹配持仓时该轮数据无效。"""
     output.unlink(missing_ok=True)
     wrapper = [args.rss_helper.resolve()] if args.rss_helper else []
     start = perf_counter()
@@ -66,7 +72,7 @@ def measure(binary, work, provider, source, output):
         child.returncode = os.waitstatus_to_exitcode(status)
         if child.returncode:
             raise SystemExit(f"{binary.name} failed with code {child.returncode}")
-    # With the optional helper, wait4 here measures the launcher instead.
+    # 使用轻量启动器时，这里的 wait4 只量到启动器，导入器峰值要用它单独报告的值。
     if not wrapper:
         stamps["peak_KiB"] = usage.ru_maxrss
     elif "cli_peak_KiB" not in stamps:
@@ -75,6 +81,7 @@ def measure(binary, work, provider, source, output):
 
 
 def profile(work, name, provider="alipay", source="input.csv"):
+    """交替运行两个版本，先核对笔数，再以首轮输出为参照逐块验证每次结果。"""
     profiles = [[], []]
     expected, output = work / "expected.bean", work / "result.bean"
     expected.unlink(missing_ok=True)
@@ -88,6 +95,7 @@ def profile(work, name, provider="alipay", source="input.csv"):
                 output.rename(expected)
             else:
                 with expected.open("rb") as left, output.open("rb") as right:
+                    # 比完左侧全部块后再读右侧一个字节，排除前缀相同但尾部多写的情况。
                     if any(block != right.read(len(block)) for block in iter(lambda: left.read(65536), b"")) or right.read(1):
                         raise SystemExit(f"{name} output mismatch")
     for label, trials in zip(("old", "new"), profiles):
@@ -127,8 +135,8 @@ with TemporaryDirectory() as folder:
         mapping.write_text("date: day\namount: value\npayee: shop\nreference: id\n")
         profile(work, "cash-order")
     if args.all or args.stress:
-        # Vary the text per transaction. Include UTF-8, quoting and an embedded
-        # newline. Reordered runs include both adjacent and nonadjacent ties.
+        # 每笔长文本都不同，并含中文、引号和换行，避免只测简单的整行复制。
+        # 乱序样本既有相邻同键，也有隔开后再次出现的同键，检查合并和重排能否同时保序。
         memo = '账单-長文-' * 80
         mapping.write_text("date: day\namount: value\nnarration: memo\n")
         for name, mixed in [("cash-long", False), ("cash-long-order", True)]:
@@ -162,8 +170,8 @@ with TemporaryDirectory() as folder:
                             else "2026-02-01 11:00:00,sell,XYZ,1,15\n")
             profile(work, name, "futu")
 
-        # Dense broker export with out-of-order timestamps, varying prices,
-        # commissions, several symbols, optional text and unique references.
+        # 宽表同时改变成交时间、单价、佣金、证券代码、可空文本和参考号。
+        # 用它检查先暂存、排序再还原源行时的内存开销及字段完整性。
         mapping.write_text(mapping.read_text() +
                            "currency: ccy\nfee: fee\ntax: tax\nsecurity_name: stock\n"
                            "reference: id\nnarration: memo\ncommission_date: placed\n"
