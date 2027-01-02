@@ -6,20 +6,18 @@
 
 ### 1.1 总体流程
 
-项目采用"读取 → 归一化 → 规则匹配 → 分录生成 → Beancount 输出（输出前经过排序/库存补全/PnL 三道后处理）"的流水线：
+CLI 按任务预检输入路径、规则、映射和输出配置。同一批内，供应商、配置路径、全局配置路径、映射路径和严格模式都一致时，共享只读预检结果。每个任务单独读取源文件、初始化库存和生成账本。交易只在单行转换与结算期间保留，正文按块暂存，整个任务的映射、转换和结算完成后才对外写出。
 
 ```text
-账单文件(CSV/XLSX)
-  -> TabularRecordReader
-  -> RawRecord
-  -> RuleEngine(全局规则 + provider 规则)
-  -> Provider::transform
+账单文件(CSV/XLS/XLSX/XLSM/XLSB)
+  -> TabularRecordReader::visit
+  -> RawRecord（证券先按源日期、委托日、成交时间和输入顺序排列）
+  -> Provider::transform + RuleEngine（全局规则及供应商规则）
   -> Transaction
-  -> 稳定排序 (sorting)
-  -> 卖出 lot 成本补全 (inventory)
-  -> 逐笔收益标注 (pnl)
-  -> BeancountWriter
-  -> .beancount
+  -> 有成本的交易逐笔处理库存及收益（inventory、pnl）
+  -> Ledger::push 汇总指令并渲染，现金流记录排序键和正文位置
+  -> Ledger::write 输出指令及有序正文
+  -> 文件同步及原子替换，或标准输出
 ```
 
 ### 1.2 模块分层
@@ -40,6 +38,18 @@
 
 - **现金流链**（bank / third-party）：优先看 `transaction_type` 关键词判方向，回退金额符号。支出借费用贷资产，收入借资产贷收入。
 - **证券链**（securities）：普通买入/卖出、逆回购（固定面值 100 CNY/份）、银证转账（仅资产划转，不走 pnl/rounding）。
+
+### 表格读取和转换
+
+内置供应商共用表格读取器。CLI 预检将提取正则编译一次，读取阶段通过 `TabularRecordReader::visit` 逐行回调。库调用者仍可用 `read_file` 或 `Provider::parse` 收集完整列表。回调返回错误时读取停止，后面的行仍可能有错误，因此回调中不要提前提交输出。扩展内置供应商时需注意 CLI 直接使用表格读取器，单独覆盖 `Provider::parse` 只影响该库接口。
+
+CSV 复用当前行的单元格缓冲，变宽或变窄时同步更新列数。按表头预绑定候选列，遇到空值继续按原优先级查找。CSV 在自动识别和兼容 UTF-8 回退时先用固定缓冲校验编码，再按同一编码解码。表头恢复依据解码后的记录字节位置，不能直接拿该位置跳转原始 GBK 文件。
+
+XLSX、XLSM、XLSB 使用 calamine 的单元格读取器，按实际坐标组成行。日期、金额、表头及空白列均沿用原有语义。无表头或使用支付宝、建行内置模板时先扫描实际占用的列范围，不能用可能过期的工作表尺寸替代。部分匹配或表头位于配置跳过位置之前时可能回读，同一行只回调一次。共享字符串仍由工作簿持有，旧版 XLS 仍加载整表。
+
+存在证券代码映射时，`TradeRows` 仅保存有值的文本和十进制数。每行各用一个字节表示两组字段的存在性，零与空字符串仍有独立位置。文本和扩展键值共用 `csv::StringRecord`，数字保留原始精度。新增字段需同步更新 `trade_columns!`，超过八列时需扩展相应位图。排序键保留源时间、输入次序、行号和字段范围，按序恢复单行。委托日缺失时仅在比较中使用交易日。只要有一行含证券代码，所有行按源顺序键排序后逐笔消费。相同时间的交易保持输入顺序，展示元数据和订单号不能改变 FIFO。首笔成功转换的日期决定历史回放截止日，遇到第一笔涉及成本的交易才加载历史。全部代码为空时仍按现金流规则排序。
+
+CLI 使用 64 KiB 的目标块大小，按完整交易切块。正文第一次达到 1 MiB 时，若已接收的交易有序，用标准库独占创建临时文件。Unix 在写入前解除目录链接，Windows 使用关闭删除标志。已乱序的现金流允许暂存至 16 MiB，以减少随机读取。同键连续交易尽量共享一段字节范围，长段在交易边界切开，同键各段按原始偏移排序。单笔超长交易、排序键、证券源字段、未匹配项和持仓仍可能增加内存。CLI 在完整转换成功后才写出指令和正文。公共 `BeancountWriter::write` 保留调用方给定的交易顺序，并与 CLI 共用指令汇总和单笔渲染。
 
 ### 1.5 输出层
 
@@ -83,14 +93,14 @@ cargo run -- --provider alipay --source testsets/支付宝交易明细测试数�
 
 ### 2.4 典型问题排查
 
-- **表头不匹配**（字段大量为空）：看日志 headers 是否与 mapping 列名一致，检查 `skip_header_lines`/`has_header_row`。
+- **表头不匹配**（字段大量为空）：看 `stage=header` 的行号与列数、`stage=map` 的失败计数，检查 `skip_header_lines`/`has_header_row`。
 - **编码乱码**：配 `tabular_options.encoding` 为 `auto`/`UTF-8`/`GBK`，看日志"检测到编码"。
 - **strict 差异**：非 strict 坏行告警跳过；strict 直接失败，适合 CI 把关。
 - **卖出证券分录看不懂**：多出的 `pnl_account` 行是"已实现盈亏承接行"，不是额外手续费。
 
 ### 2.5 测试重点
 
-`tests/financial_regressions.rs` 直接启动二进制，覆盖发布模板的外币记账、同日多笔买卖和手续费、跨期持仓、坏金额与溢出、配置覆盖和字符串转义。`tests/output_faults.rs` 用回环 TCP、短写、写入中断、超时验证 `Write` 接口。CLI 本身不依赖网络。
+`tests/financial_regressions.rs` 直接启动二进制，覆盖发布模板的外币记账、同日多笔买卖和手续费、跨期持仓、坏金额与溢出、配置覆盖和字符串转义。`tests/output_faults.rs` 用回环 TCP、短写、写入中断、超时验证 `Write` 接口。合成的 `tests/fixtures/sparse.xlsx` 专门覆盖过期的工作表尺寸、空行、起始列偏移和末行扩列。CLI 本身不依赖网络。断连和写出零字节均应返回错误，禁止在部分写出后自动重放整笔交易。性能比较和脱敏数据回放见 [REFACTOR.md](REFACTOR.md)。
 
 `tests/fixtures/yinhe.xlsx` 为合成数据，只含说明行、表头、利息归本和一买一卖。对应的批量回归测试使用内嵌银河映射，在隔离目录内写出结果，同时检查第二个任务配置错误时第一个任务的旧账本不变。
 
@@ -99,9 +109,10 @@ cargo run -- --provider alipay --source testsets/支付宝交易明细测试数�
 ```sh
 cargo build --release --locked
 python3 scripts/bench_import.py /path/to/old-binary target/release/beancount-importer-rust --runs 3 --lots 50000
+python3 scripts/profile_cash.py /path/to/old-binary target/release/beancount-importer-rust --all --runs 5
 ```
 
-脚本交替运行新旧二进制，计时包括进程启动、配置加载、读入、转换和文件写出，每次逐字节检查输出。测试数据生成与比对耗时不计入。只有单字段必要等值条件进入规则索引，多字段和 OR 条件保留完整匹配。每次修改索引需验证顺序、覆盖和 terminal 行为。
+`profile_cash.py --all` 覆盖现金流、稀疏工作表、含订单号的乱序现金流、两组长文本和四组 FIFO。用 `--stress` 可只对照普通现金流、顺序及乱序长文本和末行有值的稀疏证券列。默认的 Linux `wait4` 峰值包含启动时继承的 Python 进程内存。用 `--rss-helper` 可通过轻量进程复测峰值，编译命令见 [REFACTOR.md](REFACTOR.md)。该模式增加了一次进程启动，耗时请用默认模式比较。脚本交替运行新旧二进制，计时包括进程启动、配置加载、读入、转换和文件写出，每次逐字节检查输出。测试数据生成与比对耗时不计入。只有单字段必要等值条件进入规则索引，多字段和 OR 条件保留完整匹配。每次修改索引需验证顺序、覆盖和 terminal 行为。
 
 
 - 单元测试：规则条件匹配、metadata key 归一化、金额解析与 transform、Writer 输出语法。
@@ -319,4 +330,12 @@ cargo test --quiet
 | `Missing amount` | 金额列未映射或无法解析 | 修 `amount` 映射、必要时 `transform: abs` |
 | `Missing security symbol` | 证券交易未映射 `symbol` | 修 `symbol` 映射或将非交易类型先 `ignore` |
 | strict 下 `field count mismatch` | 分隔符/表头设置错 | 修 `delimiter`、`skip_header_lines`、`has_header_row` |
-| strict 下 `Mapping error` | `regex_extract` 非法或列名拼错 | 修正正则/列名后重跑 strict |
+| `stage=map` 或 `stage=config` | `regex_extract` 非法或列名拼错 | 修正正则/列名后重跑 strict |
+
+### 财务事件与回放验证
+
+读取器在执行规则前解析源委托日、成交时间和分拆参数。内置供应商通过 `Transaction::event()` 提供只读的 `FinancialEvent`。该字段不会由反序列化恢复。现金、买卖和分拆共用展示字段处理。证券库存只根据已验证的事件与过账结算。需要新财务字段时应扩展映射和事件，并提供冲突、空值、零值与跨期测试。请勿从渲染结果反推金额、费用或排序键。
+
+公共读取器在打开源文件前检查编码、分隔符和映射正则。直接调用 `Provider::transform` 得到的分拆尚未结算，公共写出器会在写出指令前拒绝它。需要自动回放与 FIFO 结算时可使用 `runtime::run` 或 `runtime::run_batch`。严格模式下任何结算错误都必须保留原文件。非严格模式可跳过独立的映射或转换错误，库存结算失败仍终止当前任务。
+
+新回归包括三次独立导入的买入、分拆、清仓与超卖，循环小数的写出及回读，以及伪造元数据和规则别名冲突。库存索引另以固定种子生成 4,000 次操作，与线性扫描逐步比对。验收脚本的 `--batch` 会用匿名链接组成临时任务，核对单进程输出与逐文件输出拼接的全部字节。请勿将样本、完整错误流或导入结果提交到仓库。

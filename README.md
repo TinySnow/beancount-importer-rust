@@ -302,6 +302,8 @@ USD 计价，自动输出 `commodity USD` 指令。
 
 ## 账单导出位置
 
+使用支付宝资金流水时，请勿把同一账期的交易明细也合并到账本。导入器保留每行记录，并提示核对重叠账期。支付宝和建行旧表的对应列及拒绝条件见 [旧版表头说明](CONFIGURATION.md#611-支付宝资金流水和建行旧表)。
+
 | 供应商 | App 路径 |
 |---|---|
 | 支付宝 | 我的 → 账单 → ··· → 开具交易流水证明 |
@@ -330,9 +332,9 @@ USD 计价，自动输出 `commodity USD` 指令。
 ## 常见调试
 
 ```bash
---log-level info     # 看到每条记录的分类结果
---log-level debug    # 看到规则匹配详情
---log-level trace    # 看到完整内部状态
+--log-level info     # 查看表头、映射、转换计数和文件提交状态
+--log-level debug    # 查看说明行跳过等诊断
+--log-level trace    # 查看交易日期和过账条数
 --strict             # 任何一条记录解析失败就报错退出
 ```
 
@@ -346,6 +348,8 @@ grep "Expenses:Food" alipay.bean | wc -l
 ```
 
 ## 文档
+
+- **[REFACTOR.md](REFACTOR.md)** — 性能基线、账单回放、兼容性变化和后续设计
 
 - **[CONFIGURATION.md](CONFIGURATION.md)** — 所有可配置项、规则语义、账户回退、最佳实践
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — 架构设计、开发调试、发布流程、新增供应商
