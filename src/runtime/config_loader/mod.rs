@@ -56,7 +56,7 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
     let normalized_provider = cli.provider.as_deref().unwrap_or("").to_lowercase();
 
     // 先加载全局配置，后续配置合并需要它。
-    let (mut global_config, global_config_path) =
+    let (global_config, global_config_path) =
         global::load_global_config(cli.global_config.as_deref())?;
 
     // 再加载供应商配置，并叠加全局默认字段。
@@ -82,16 +82,15 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
             "inventory_seed_files requires output.booking_method FIFO".into(),
         ));
     }
-    for rule in global_config
+    for (index, rule) in global_config
         .global_rules
-        .iter_mut()
-        .chain(provider_config.rules.iter_mut())
+        .iter()
+        .chain(provider_config.rules.iter())
+        .enumerate()
     {
         use crate::model::rule::condition_operator::ConditionOperator;
-        rule.action.metadata = crate::providers::shared::transaction_enricher::rule_metadata(
-            &normalized_provider,
-            &rule.action.metadata,
-        )?;
+        crate::utils::metadata::rule_metadata(&normalized_provider, &rule.action.metadata)
+            .map_err(|e| ImporterError::Config(format!("rule_index={} reason={e}", index + 1)))?;
         if rule.conditions.iter().any(|condition|matches!(&condition.operator,ConditionOperator::Between{min,max} if min > max)) {
             return Err(ImporterError::Config(format!("rule {:?} between requires min <= max",rule.name)));
         }
@@ -121,12 +120,13 @@ pub fn load(cli: &Cli) -> ImporterResult<LoadedConfig> {
         mapping_base_path,
     )?;
 
-    let reader = super::reader::tabular::TabularRecordReader::prepare(
+    let mut reader = super::reader::tabular::TabularRecordReader::prepare(
         &provider_config,
         cli.strict,
         &field_mapping,
-        stock.then_some(normalized_provider),
+        stock.then(|| normalized_provider.clone()),
     )?;
+    reader.provider = Some(normalized_provider);
     let seeds = super::inventory::seed::loader::seed_files(
         &provider_config.inventory_seed_files,
         &provider_config.inventory_seed_exclude_dirs,

@@ -263,7 +263,11 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
                 loaded
                     .reader
                     .visit(source, Some(&loaded.mapping), emit)
-                    .map_err(|e| e.with_context("stage=read"))
+                    .map_err(|e| match e {
+                        // Streaming callbacks may fail during mapping, settlement or rendering.
+                        ImporterError::Row { .. } | ImporterError::Internal(_) => e,
+                        _ => e.with_context("stage=read"),
+                    })
             })?;
             let count = transactions.count;
             transactions
@@ -274,10 +278,10 @@ fn import(tasks: Vec<(Cli, String)>, batch: Option<&Path>) -> ImporterResult<()>
         };
         if let Some(dest) = output {
             write_atomic(&dest, process)
-                .map_err(|e| e.with_context(format!("{context} output={}", dest.display())))?;
+                .map_err(|e| e.in_task(format!("{context} output={}", dest.display())))?;
             info!("stage=commit {context} output={} status=ok", dest.display());
         } else {
-            process(&mut io::stdout().lock()).map_err(|e| e.with_context(context))?;
+            process(&mut io::stdout().lock()).map_err(|e| e.in_task(context))?;
         }
     }
     Ok(())

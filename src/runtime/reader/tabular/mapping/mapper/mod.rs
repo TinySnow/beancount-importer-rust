@@ -210,14 +210,14 @@ impl TabularRecordReader {
                 }
                 Err(error) => {
                     failed += 1;
-                    warn!("stage=map line={} error={}", row.line_no, error);
-
+                    let error = error.at_row("map", row.line_no);
                     if self.strict_mode {
-                        return Err(ImporterError::Parse {
-                            line: row.line_no,
-                            message: format!("stage=map {error}"),
-                        });
+                        return Err(error);
                     }
+                    warn!(
+                        "provider={} {error}",
+                        self.provider.as_deref().unwrap_or("unknown")
+                    );
                 }
             }
         }
@@ -225,8 +225,9 @@ impl TabularRecordReader {
         info!("stage=map format={source} rows={count} failed={failed}");
         if count == 0 {
             return Err(ImporterError::Config(format!(
-                "stage=map no usable rows, failed={failed}, check header and skip_header_lines"
-            )));
+                "no usable rows, failed={failed}, check header and skip_header_lines"
+            ))
+            .with_context("stage=map"));
         }
         Ok(())
     }

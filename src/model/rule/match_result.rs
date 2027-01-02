@@ -80,6 +80,11 @@ impl MatchResult {
     /// 行为与 [`apply_action`](Self::apply_action) 一致，但在写入标量字符串字段前，
     /// 会将字段值中的 `{1}` / `{2}` / ... 替换为 `captures` 中的对应元素。
     pub fn apply_action_with_captures(&mut self, action: &RuleAction, captures: &[String]) {
+        self.apply_fields(action, captures);
+        self.metadata.extend(action.metadata.clone());
+    }
+
+    pub(super) fn apply_fields(&mut self, action: &RuleAction, captures: &[String]) {
         for (dest, input) in [
             (&mut self.debit_account, &action.debit_account),
             (&mut self.credit_account, &action.credit_account),
@@ -100,8 +105,6 @@ impl MatchResult {
         self.flag = action.flag.or(self.flag);
         self.tags.extend_from_slice(&action.tags);
         self.links.extend_from_slice(&action.links);
-        self.metadata.extend(action.metadata.clone());
-
         self.ignore |= action.ignore;
     }
 }

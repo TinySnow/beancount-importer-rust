@@ -5,6 +5,7 @@ use crate::{
         config::meta_value::MetaValue,
         transaction::{FinancialEvent, Transaction},
     },
+    utils::decimal::{exact_add, exact_mul, exact_sub},
 };
 use rust_decimal::Decimal;
 
@@ -16,8 +17,7 @@ pub(crate) fn annotate_trade_profit_metadata(
         let mut quote = None;
         let mut sold = false;
         let mut unresolved = false;
-        let overflow =
-            || ImporterError::Conversion(format!("stage=pnl date={} arithmetic overflow", tx.date));
+        let overflow = || ImporterError::Conversion("arithmetic overflow or precision loss".into());
         for p in &tx.postings {
             let Some(amount) = &p.amount else { continue };
             if p.inferred_cost {
@@ -30,10 +30,9 @@ pub(crate) fn annotate_trade_profit_metadata(
                     .as_ref()
                     .is_some_and(|price| price.currency != cost.currency)
             {
-                return Err(ImporterError::Conversion(format!(
-                    "stage=pnl date={} commodity={} inconsistent quote and cost currency",
-                    tx.date, amount.currency
-                )));
+                return Err(ImporterError::Conversion(
+                    "inconsistent quote and cost currency".into(),
+                ));
             }
             quote = Some(cost.currency.as_str());
             if amount.number < Decimal::ZERO {
@@ -46,8 +45,8 @@ pub(crate) fn annotate_trade_profit_metadata(
                 // lose its last digit if subtracted from a large price first.
                 let units = amount.number.abs();
                 let add = |sum: Decimal, unit: Decimal| {
-                    unit.checked_mul(units)
-                        .and_then(|value| sum.checked_add(value))
+                    exact_mul(unit, units)
+                        .and_then(|value| exact_add(sum, value))
                         .ok_or_else(overflow)
                 };
                 proceeds = add(proceeds, price.number)?;
@@ -63,8 +62,8 @@ pub(crate) fn annotate_trade_profit_metadata(
         if !sold && fees.is_zero() {
             continue;
         }
-        let gross = proceeds.checked_sub(basis).ok_or_else(overflow)?;
-        let net = gross.checked_sub(fees).ok_or_else(overflow)?;
+        let gross = exact_sub(proceeds, basis).ok_or_else(overflow)?;
+        let net = exact_sub(gross, fees).ok_or_else(overflow)?;
         for (key, value) in [("grossPnl", gross), ("feeTotal", fees), ("netPnl", net)] {
             tx.metadata.insert(key.into(), MetaValue::Number(value));
         }

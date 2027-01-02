@@ -82,9 +82,9 @@ impl TabularRecordReader {
         if let Some(ref raw) = record.currency
             && crate::utils::currency::try_normalize(raw).is_none()
         {
-            return Err(ImporterError::Conversion(format!(
-                "unrecognized currency '{raw}', check currency mapping"
-            )));
+            return Err(ImporterError::Conversion(
+                "unrecognized currency, check currency mapping".into(),
+            ));
         }
         self.map_statement_facts(fields, mapping, &mut record)?;
         self.fill_direction_type_extra(&mut record);
@@ -274,26 +274,32 @@ impl TabularRecordReader {
                     }
                 }
                 "position" if split => {
-                    legacy = Some(parse_decimal(raw).ok_or_else(|| {
+                    let position = parse_decimal(raw).ok_or_else(|| {
                         ImporterError::Conversion("invalid split position".into())
-                    })?);
+                    })?;
+                    if legacy.is_some_and(|other| other != position) {
+                        return Err(ImporterError::Conversion(
+                            "conflicting split position aliases".into(),
+                        ));
+                    }
+                    legacy = Some(position);
                 }
-                "orderId" if row.reference.is_none() => row.reference = Some(raw.to_owned()),
+                "orderId" => match &row.reference {
+                    Some(id) if id != raw => {
+                        return Err(ImporterError::Conversion(
+                            "conflicting reference and orderId".into(),
+                        ));
+                    }
+                    None => row.reference = Some(raw.to_owned()),
+                    _ => {}
+                },
                 "type" if row.transaction_type.is_none() && row.split_direction.is_none() => {
                     row.split_direction = CashflowDirection::parse(raw);
                 }
                 _ => {}
             }
             let value = value.unwrap_or_else(|| raw.to_owned());
-            if let Some(old) = row.extra.get(*key) {
-                if old != &value {
-                    return Err(ImporterError::Conversion(format!(
-                        "conflicting values for {key}"
-                    )));
-                }
-            } else {
-                row.extra.insert((*key).to_owned(), value);
-            }
+            crate::utils::metadata::insert_unique(&mut row.extra, (*key).to_owned(), value)?;
         }
         if split {
             let explicit = fields.decimal(&mapping.split_new_quantity)?;

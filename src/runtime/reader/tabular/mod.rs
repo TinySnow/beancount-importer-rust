@@ -61,6 +61,7 @@ pub struct TabularRecordReader {
     has_header: bool,
     /// 严格模式：遇到字段数量或映射错误时立即返回错误。
     pub(in crate::runtime) strict_mode: bool,
+    pub(in crate::runtime) provider: Option<String>,
     preset: Option<String>,
     patterns: Option<std::collections::HashMap<String, regex::Regex>>,
 }
@@ -98,6 +99,7 @@ impl TabularRecordReader {
             skip_lines,
             has_header,
             strict_mode,
+            provider: None,
             preset: None,
             patterns: None,
         }

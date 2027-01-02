@@ -1,10 +1,7 @@
 //! Replay holdings by transaction date, with deterministic file and line tie breaks.
 use super::super::InventoryState;
 use super::parser::{parse_seed_posting_line, parse_seed_transaction_date};
-use crate::{
-    error::{ImporterError, ImporterResult},
-    utils::currency_kind::is_fiat_currency,
-};
+use crate::error::{ImporterError, ImporterResult};
 use chrono::NaiveDate;
 use std::{
     collections::BTreeSet,
@@ -27,9 +24,8 @@ pub(crate) fn seed_files(
 ) -> ImporterResult<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     for path in paths {
-        collect(Path::new(path), exclude, &mut files).map_err(|e| {
-            ImporterError::Io(e).with_context(format!("stage=inventory seed={path}"))
-        })?;
+        collect(Path::new(path), exclude, &mut files)
+            .map_err(|e| ImporterError::Io(e).with_context(format!("seed={path}")))?;
     }
     Ok(files)
 }
@@ -39,9 +35,10 @@ pub(crate) fn replay(
     cutoff: Option<NaiveDate>,
 ) -> ImporterResult<InventoryState> {
     let mut entries = Vec::new();
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
+        let seed = index + 1;
         let content = fs::read_to_string(file).map_err(|e| {
-            ImporterError::Io(e).with_context(format!("stage=inventory seed={}", file.display()))
+            ImporterError::Io(e).with_context(format!("stage=inventory seed_index={seed}"))
         })?;
         let mut date = None;
         for (index, line) in content.lines().enumerate() {
@@ -50,13 +47,7 @@ pub(crate) fn replay(
                 if date.is_none()
                     && matches!(line.split_whitespace().nth(1), Some("*" | "!" | "txn"))
                 {
-                    return Err(ImporterError::Parse {
-                        line: index + 1,
-                        message: format!(
-                            "stage=inventory seed={} invalid transaction date",
-                            file.display()
-                        ),
-                    });
+                    return Err(seed_error(seed, index + 1, "invalid transaction date"));
                 }
                 continue;
             }
@@ -65,23 +56,20 @@ pub(crate) fn replay(
                 continue;
             }
             // An absent sell cost date is a wildcard. Only buys inherit their date.
-            let Some(posting) =
-                parse_seed_posting_line(line).map_err(|reason| ImporterError::Parse {
-                    line: index + 1,
-                    message: format!("stage=inventory seed={} {reason}", file.display()),
-                })?
+            let Some(posting) = parse_seed_posting_line(line)
+                .map_err(|reason| seed_error(seed, index + 1, reason))?
             else {
                 continue;
             };
-            if is_fiat_currency(&posting.commodity) || posting.quantity.is_zero() {
+            if posting.quantity.is_zero() {
                 continue;
             }
-            entries.push((day, posting, file, index + 1));
+            entries.push((day, posting, seed, index + 1));
         }
     }
     entries.sort_by_key(|entry| entry.0);
     let mut inventory = InventoryState::default();
-    for (day, posting, file, line) in entries {
+    for (day, posting, seed, line) in entries {
         let lots = inventory
             .lots
             .entry((posting.account, posting.commodity))
@@ -93,19 +81,17 @@ pub(crate) fn replay(
         } else {
             let remaining = lots
                 .consume(posting.quantity.abs(), posting.cost.as_ref(), |_, _| {})
-                .map_err(|reason| ImporterError::Parse {
-                    line,
-                    message: format!("stage=inventory seed={} {reason}", file.display()),
-                })?;
+                .map_err(|reason| seed_error(seed, line, reason))?;
             if !remaining.is_zero() {
-                log::warn!(
-                    "stage=inventory seed={} line={line} unmatched={remaining} check prior holdings",
-                    file.display()
-                );
+                inventory.unmatched_seeds.push((seed, line));
             }
         }
     }
     Ok(inventory)
+}
+
+fn seed_error(seed: usize, line: usize, reason: &str) -> ImporterError {
+    ImporterError::Conversion(format!("seed_index={seed} {reason}")).at_row("inventory", line)
 }
 
 fn collect(path: &Path, exclude: &[String], files: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {

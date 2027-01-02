@@ -1,5 +1,6 @@
 //! Only a split event can turn a removal into replacement inventory.
 use super::InventoryState;
+use crate::utils::decimal::{exact_add, exact_mul};
 use crate::{
     error::{ImporterError, ImporterResult},
     model::{
@@ -13,6 +14,9 @@ use rust_decimal::Decimal;
 /// remainder over a second lot one price tick higher. Both products are exact
 /// even after writing and reloading the ledger. No rounding account is needed.
 fn allocation(total: Decimal, units: Decimal) -> Option<Vec<(Decimal, Decimal)>> {
+    if total < Decimal::ZERO || units <= Decimal::ZERO {
+        return None;
+    }
     let total = total.normalize();
     let units = units.normalize();
     let count = units.mantissa();
@@ -22,7 +26,12 @@ fn allocation(total: Decimal, units: Decimal) -> Option<Vec<(Decimal, Decimal)>>
         basis *= 10;
         scale += 1;
     }
-    let price_scale = scale.checked_sub(units.scale())?;
+    // Scaling a very large basis up to the quantity scale may overflow
+    // even when a single exact price exists (e.g. Decimal::MAX / 1.5).
+    let Some(price_scale) = scale.checked_sub(units.scale()) else {
+        let price = total.checked_div(units)?.normalize();
+        return (exact_mul(units, price)? == total).then(|| vec![(units, price)]);
+    };
     let (price, remainder) = (basis / count, basis % count);
     let mut result = Vec::with_capacity(2);
     for (ticks, cost) in [(count - remainder, price), (remainder, price + 1)] {
@@ -59,15 +68,9 @@ fn replacement_lots(
             .number
             .abs()
             .normalize();
-        let price = cost.number.normalize();
-        let basis = units
-            .checked_mul(price)
-            .filter(|v| v.scale() == units.scale() + price.scale() || price.is_zero())
-            .ok_or("split basis overflow or precision loss")?;
-        total = total
-            .checked_add(basis)
-            .filter(|v| *v - basis == total && *v - total == basis)
-            .ok_or("split cost overflow or precision loss")?;
+        let basis =
+            exact_mul(units, cost.number).ok_or("split basis overflow or precision loss")?;
+        total = exact_add(total, basis).ok_or("split cost overflow or precision loss")?;
     }
     if terms.total_cost.is_some_and(|declared| declared != total) {
         return Err("split cost mismatch with removed inventory");
@@ -75,11 +78,40 @@ fn replacement_lots(
     allocation(total, terms.new_quantity).ok_or("unrepresentable split unit cost")
 }
 
+// Before FIFO, the two postings must describe exactly the verified event.
+fn valid_split_legs(postings: &[Posting], old: Decimal, new: Decimal) -> bool {
+    let [out, incoming] = postings else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (&out.amount, &incoming.amount) else {
+        return false;
+    };
+    old > Decimal::ZERO
+        && new > Decimal::ZERO
+        && out.inferred_cost
+        && out.cost.is_none()
+        && incoming.cost.is_none()
+        && !incoming.inferred_cost
+        && out.account == incoming.account
+        && a.currency == b.currency
+        && a.number == -old
+        && b.number == new
+}
+
 pub(crate) fn resolve_inferred_cost_postings_with_inventory(
     transactions: &mut [Transaction],
     inventory: &mut InventoryState,
 ) -> ImporterResult<()> {
     for tx in transactions {
+        if let Some(FinancialEvent::Split {
+            old_units, terms, ..
+        }) = &tx.event
+            && !valid_split_legs(&tx.postings, *old_units, terms.new_quantity)
+        {
+            return Err(ImporterError::Conversion(
+                "inconsistent split postings".into(),
+            ));
+        }
         let mut rewritten = Vec::with_capacity(tx.postings.len());
         for mut posting in tx.postings.drain(..) {
             let Some(amount) = posting.amount.as_ref() else {
@@ -95,12 +127,7 @@ pub(crate) fn resolve_inferred_cost_postings_with_inventory(
                 rewritten.push(posting);
                 continue;
             }
-            let problem = |reason: &str| {
-                ImporterError::Conversion(format!(
-                    "stage=inventory date={} commodity={} {reason}",
-                    tx.date, amount.currency
-                ))
-            };
+            let problem = |reason: &str| ImporterError::Conversion(reason.into());
             let lots = inventory
                 .lots
                 .entry((posting.account.clone(), amount.currency.clone()))
@@ -147,9 +174,7 @@ pub(crate) fn resolve_inferred_cost_postings_with_inventory(
                         "incomplete split basis, check inventory_seed_files",
                     ));
                 }
-                inventory
-                    .unmatched
-                    .push((tx.date, amount.currency.clone(), rest));
+                inventory.unmatched += 1;
                 posting.amount.as_mut().expect("sale has amount").number = -rest;
                 rewritten.push(posting);
             }
@@ -179,6 +204,51 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn split_cannot_move_cost_between_positions_or_change_either_quantity() {
+        use crate::model::account::amount::Amount;
+        let leg = |n| Posting::new("Assets:Test").with_amount(Amount::new(n, "XYZ"));
+        let mut legs = [leg(-Decimal::ONE).with_inferred_cost(), leg(Decimal::TWO)];
+        assert!(valid_split_legs(&legs, Decimal::ONE, Decimal::TWO));
+        assert!(!valid_split_legs(&legs, Decimal::TWO, Decimal::TWO));
+        assert!(!valid_split_legs(&legs, Decimal::ONE, Decimal::ONE));
+        legs[1].account = "Assets:Other".into();
+        assert!(!valid_split_legs(&legs, Decimal::ONE, Decimal::TWO));
+    }
+
+    #[test]
+    fn allocation_rejects_invalid_or_inexact_terms() {
+        for units in [Decimal::ZERO, -Decimal::ONE, Decimal::new(1, 28)] {
+            assert!(allocation(Decimal::MAX, units).is_none());
+        }
+        assert!(allocation(-Decimal::ONE, Decimal::ONE).is_none());
+        assert!(allocation(Decimal::MAX, Decimal::new(16, 1)).is_none());
+    }
+
+    #[test]
+    fn allocation_handles_small_total_and_fractional_units_without_loss() {
+        for (total, units) in [
+            ("0.0000000000000000000000000001", "3"),
+            ("1", "0.0000000000000000000000000003"),
+            ("1.1", "0.0000000000000000000000000003"),
+            ("79228162514264337593543950335", "1.5"),
+        ] {
+            let total = Decimal::from_str_exact(total).unwrap();
+            let units = Decimal::from_str_exact(units).unwrap();
+            let lots = allocation(total, units).expect("exact allocation");
+            assert_eq!(
+                lots.iter().map(|(quantity, _)| quantity).sum::<Decimal>(),
+                units
+            );
+            assert_eq!(
+                lots.iter()
+                    .map(|(quantity, price)| quantity.checked_mul(*price).unwrap())
+                    .sum::<Decimal>(),
+                total
+            );
         }
     }
 }

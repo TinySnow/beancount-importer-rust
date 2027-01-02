@@ -142,6 +142,6 @@ fn rejects_unknown_transaction_type_instead_of_guessing_sell() {
 
     let message = error.to_string();
     assert!(message.contains("Cannot determine buy/sell direction"));
-    assert!(message.contains("未知业务"));
-    assert!(message.contains("601881"));
+    assert!(!message.contains("未知业务"));
+    assert!(!message.contains("601881"));
 }

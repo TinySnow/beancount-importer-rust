@@ -37,7 +37,7 @@ pub(crate) fn transform_security_record(
     rule_engine: &RuleEngine,
     config: &ProviderConfig,
 ) -> ImporterResult<Option<Transaction>> {
-    let rules = rule_engine.match_record(&record);
+    let rules = rule_engine.match_for_import(&record, provider.name())?;
     if rules.ignore {
         return Ok(None);
     }

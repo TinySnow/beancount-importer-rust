@@ -93,6 +93,7 @@ pub struct FieldMapping {
     /// 读取器同时兼容旧版反向写法（`csv_column -> extra_key`），
     /// 便于平滑迁移历史配置。
     #[serde(default)]
+    #[serde(deserialize_with = "crate::utils::metadata::unique_fields")]
     pub extra_fields: HashMap<String, String>,
 
     /// 日期解析格式列表。

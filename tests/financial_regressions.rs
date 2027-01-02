@@ -1420,3 +1420,321 @@ fn inaccessible_spool_only_blocks_large_tasks_and_never_replaces_a_file() {
         case.expect_error(result, "stage=render line=2");
     }
 }
+
+#[test]
+fn phase7_partial_sale_and_liquidation_match_continuous_fifo() {
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    let c = split_case("");
+    c.put(
+        "map.yml",
+        &format!("{TRADES}tax: tax\nsplit_new_quantity: new\nsplit_total_cost: basis\n"),
+    );
+    let header = format!("{},tax,new,basis\n", HEADER.trim());
+    let periods = [
+        "2026-01-02,buy,XYZ,1,16,B,0.20,USD,0,,\n2026-01-01,buy,XYZ,2,10,A,0.10,USD,0,,\n",
+        "2026-02-01,split,XYZ,-3,0,C,0,USD,0,7,36\n",
+        "2026-03-01,sell,XYZ,2,8,D,0.25,USD,0.05,,\n",
+        "2026-04-01,sell,XYZ,5,9,E,0.35,USD,0.05,,\n",
+    ];
+    c.put("rows.csv", &format!("{header}{}", periods.concat()));
+    success(c.import("futu"));
+    let continuous = c.ledger();
+    let mut history = String::new();
+    let mut ledgers = Vec::new();
+    for rows in periods {
+        c.put("seed.bean", &history);
+        c.put("rows.csv", &format!("{header}{rows}"));
+        let result = c.import("futu");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("unmatched="));
+        success(result);
+        let ledger = c.ledger();
+        history.push_str(&ledger);
+        history.push('\n');
+        ledgers.push(ledger);
+    }
+    // Ignore per-file directives and separators only.
+    let body = |s: &str| {
+        s.lines()
+            .filter(|l| !l.is_empty() && !l.contains(" commodity ") && !l.contains(" open "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&history), body(&continuous));
+    // 36 / 7 leaves six high ticks and one low tick at 27 places.
+    // Compare the written values as integer ticks, independently of Decimal arithmetic.
+    let low = 5_142_857_142_857_142_857_142_857_142_i128;
+    let scale = 10_i128.pow(27);
+    let lots = |ledger: &str| {
+        ledger
+            .lines()
+            .filter(|line| line.contains(" XYZ {"))
+            .map(|line| {
+                let mut parts = line.split_whitespace();
+                let units = Decimal::from_str_exact(parts.nth(1).unwrap())
+                    .unwrap()
+                    .normalize();
+                assert_eq!(units.scale(), 0);
+                let price =
+                    Decimal::from_str_exact(parts.nth(1).unwrap().trim_start_matches('{')).unwrap();
+                (
+                    units.mantissa(),
+                    price.mantissa() * 10_i128.pow(27 - price.scale()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lots(&ledgers[1]),
+        [(-2, 10 * scale), (-1, 16 * scale), (1, low), (6, low + 1)]
+    );
+    assert_eq!(lots(&ledgers[2]), [(-1, low), (-1, low + 1)]);
+    assert_eq!(lots(&ledgers[3]), [(-5, low + 1)]);
+    let sold = low + (low + 1);
+    let remaining = 5 * (low + 1);
+    assert_eq!(sold + remaining, 36 * scale);
+    for (i, proceeds, cost, fee) in [(2, 16, sold, dec!(0.30)), (3, 45, remaining, dec!(0.40))] {
+        let ledger = &ledgers[i];
+        assert!(ledger.contains("USD, 2026-02-01}"));
+        let gross = Decimal::from_i128_with_scale(proceeds * scale - cost, 27);
+        assert_eq!(ledger_number(ledger, "grossPnl: "), gross);
+        assert_eq!(ledger_number(ledger, "feeTotal: "), fee);
+        assert_eq!(ledger_number(ledger, "netPnl: "), gross - fee);
+    }
+    // Cash = -20.10 -16.20 +15.70 +44.60, including all four fees.
+    let net: Decimal = continuous
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("netPnl: "))
+        .map(|n| Decimal::from_str_exact(n).unwrap())
+        .sum();
+    assert_eq!(net, dec!(24));
+    for amount in ["-20.10", "-16.20", "15.70", "44.60"] {
+        assert!(continuous.contains(&format!("  {amount} USD")));
+    }
+    c.put("seed.bean", &history);
+    c.put(
+        "rows.csv",
+        &format!("{header}2026-05-01,sell,XYZ,1,9,F,0,USD,0,,\n"),
+    );
+    success(c.import("futu"));
+    assert!(c.ledger().contains("-1.00 XYZ {}") && !c.ledger().contains("Pnl:"));
+}
+
+#[test]
+fn phase7_replay_distinguishes_costed_ticker_from_cash_and_reads_padded_units() {
+    let c = split_case("");
+    for (symbol, units) in [("CAD", "2"), ("XYZ", "79228162514264337593543950335")] {
+        c.put("seed.bean", "");
+        c.put(
+            "rows.csv",
+            &format!("{SPLIT_HEADER}2026-01-01,buy,{symbol},{units},1,USD,,\n"),
+        );
+        success(c.import("futu"));
+        c.put("seed.bean", &c.ledger());
+        c.put(
+            "rows.csv",
+            &format!("{SPLIT_HEADER}2026-02-01,sell,{symbol},1,2,USD,,\n"),
+        );
+        success(c.import("futu"));
+        assert!(c.ledger().contains("grossPnl: 1\n"), "{symbol}");
+    }
+}
+
+#[test]
+fn phase7_unrepresentable_sale_cannot_silently_round_basis_or_gain() {
+    let c = split_case(&BASIS.replace("10 USD", "1 USD"));
+    for (units, price) in [("0.1", "1"), ("1", "10")] {
+        c.put("rows.csv",&format!("{SPLIT_HEADER}2026-02-01,split,XYZ,1,0,USD,3,\n2026-02-02,sell,XYZ,{units},{price},USD,,\n"));
+        c.expect_error(c.import("futu"), "precision loss");
+    }
+}
+
+#[test]
+fn phase7_later_rules_override_aliases_but_cannot_forge_profit() {
+    let c = split_case(BASIS);
+    c.put("global.yml", "global_rules:\n  - conditions: [{field: transaction_type, equals: sell}]\n    action: {metadata: {payment_method: first, memo: global}}\n");
+    c.put("config.yml", r#"mapping_file: map.yml
+inventory_seed_files: [seed.bean]
+rules:
+  - conditions: [{field: transaction_type, equals: sell}]
+    priority: 2
+    action: {metadata: {method: last, note: final, NET_PNL: '999', grossPNL: '999', FEE_TOTAL: '999', SYMBOL: fake, SOURCE: fake}}
+  - conditions: [{field: transaction_type, equals: sell}]
+    priority: 1
+    action: {metadata: {pay_method: middle, remark: middle}}
+"#);
+    c.put(
+        "rows.csv",
+        &format!("{SPLIT_HEADER}2026-02-01,sell,XYZ,1,15,USD,,777\n"),
+    );
+    success(c.run(&[
+        "-p",
+        "futu",
+        "-s",
+        "rows.csv",
+        "-g",
+        "global.yml",
+        "-o",
+        "out.bean",
+        "--strict",
+    ]));
+    let ledger = c.ledger();
+    for field in [
+        "method: \"last\"",
+        "note: \"final\"",
+        "netPnl: 5\n",
+        "grossPnl: 5\n",
+        "feeTotal: 0\n",
+    ] {
+        assert_eq!(ledger.matches(field).count(), 1, "{field}");
+    }
+    assert!(!ledger.contains("999") && !ledger.contains("777") && !ledger.contains("fake"));
+}
+
+#[test]
+fn phase7_row_errors_report_one_stage_and_physical_line_without_cell_values() {
+    let c = split_case(BASIS);
+    for (stage, row, reason) in [
+        (
+            "map",
+            "buy,PRIVATE,1,10,PRIVATE!,,",
+            "unrecognized currency",
+        ),
+        (
+            "transform",
+            "PRIVATE,PRIVATE,1,10,USD,,",
+            "Cannot determine",
+        ),
+        (
+            "inventory",
+            "split,PRIVATE,1,0,USD,2,",
+            "incomplete split basis",
+        ),
+        ("pnl", "sell,XYZ,1,12,CNY,,PRIVATE", "inconsistent quote"),
+    ] {
+        c.put(
+            "rows.csv",
+            &format!("{SPLIT_HEADER}2026-04-01,buy,ABC,2,15,USD,,\n2026-02-01,{row}\n"),
+        );
+        let out = c.import("futu");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().find(|l| l.starts_with("Error:")).unwrap();
+        assert_eq!(line.matches("stage=").count(), 1, "{line}");
+        for item in [
+            format!("stage={stage}").as_str(),
+            "provider=futu",
+            "line=3",
+            "reason=",
+            reason,
+        ] {
+            assert!(line.contains(item), "{line}");
+        }
+        assert!(!err.contains("PRIVATE"));
+        c.expect_error(out, reason);
+    }
+}
+
+#[test]
+fn phase7_security_short_name_is_an_explicit_display_override() {
+    let c = split_case("");
+    c.put(
+        "map.yml",
+        &format!("{TRADES}security_name: full\nextra_fields: {{security_name: short}}\n"),
+    );
+    c.put("rows.csv",&format!("{},full,short\n2026-02-01,buy,XYZ,1,10,A,0,USD,First Full,Short\n2026-02-02,buy,XYZ,1,12,B,0,USD,Second Full,\n",HEADER.trim()));
+    success(c.import("futu"));
+    let ledger = c.ledger();
+    assert!(ledger.contains("securityName: \"Short\""));
+    assert!(ledger.contains("securityName: \"Second Full\""));
+    assert_eq!(ledger.matches("securityName:").count(), 2);
+}
+
+#[test]
+fn phase7_duplicate_yaml_keys_cannot_discard_a_mapping_or_action() {
+    let c = split_case("");
+    c.put("rows.csv", "day,value,a,b\n2026-02-01,1,A,B\n");
+    c.put(
+        "map.yml",
+        "date: day\namount: value\nextra_fields: {method: a, method: b}\n",
+    );
+    c.expect_error(c.import("alipay"), "conflict");
+    c.put(
+        "map.yml",
+        "date: day\namount: value\nextra_fields: {method: a, method: a}\n",
+    );
+    c.put("config.yml","mapping_file: map.yml\nrules:\n  - conditions: [{field: amount, equals: '1'}]\n    action: {metadata: {note: first, note: second}}\n");
+    c.expect_error(c.import("alipay"), "conflict");
+    c.put("config.yml", "mapping_file: map.yml\n");
+    success(c.import("alipay"));
+    assert_eq!(c.ledger().matches("method: \"A\"").count(), 1);
+}
+
+#[test]
+fn phase7_seed_failures_and_warnings_are_scoped_and_redacted() {
+    let c = split_case(
+        "2026-01-01 * \"PRIVATE\"\n  Assets:Test  -23 PRIVATE {}\n  Assets:Test  1 PRIVATE {bad cost}\n",
+    );
+    c.put(
+        "rows.csv",
+        &format!("{SPLIT_HEADER}2026-02-01,buy,XYZ,1,2,USD,,\n"),
+    );
+    let result = c.import("futu");
+    let err = String::from_utf8_lossy(&result.stderr);
+    for detail in [
+        "provider=futu",
+        "stage=inventory",
+        "seed_index=1",
+        "line=3",
+        "invalid cost",
+    ] {
+        assert!(err.contains(detail));
+    }
+    assert!(!err.contains("PRIVATE") && !err.contains("unmatched="));
+    c.expect_error(result, "invalid cost");
+    c.put(
+        "seed.bean",
+        "2026-01-01 * \"PRIVATE\"\n  Assets:Test  -23 PRIVATE {}\n",
+    );
+    c.put(
+        "rows.csv",
+        &format!(
+            "{SPLIT_HEADER}2026-02-01,sell,PRIVATE,23,2,USD,,\n2026-02-02,unknown,XYZ,1,2,USD,,\n"
+        ),
+    );
+    let result = c.import("futu");
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("unmatched="));
+    c.expect_error(result, "Cannot determine");
+    c.put(
+        "rows.csv",
+        &format!("{SPLIT_HEADER}2026-02-01,sell,PRIVATE,23,2,USD,,\n"),
+    );
+    let result = c.import("futu");
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(err.matches("unmatched=").count(), 2);
+    assert!(
+        err.contains("seed_index=1 line=2")
+            && !err.contains("PRIVATE")
+            && !err.contains("unmatched=23")
+    );
+    success(result);
+}
+
+#[test]
+fn phase7_non_strict_mapping_warning_has_provider_without_echoing_the_cell() {
+    let c = split_case("");
+    c.put(
+        "rows.csv",
+        &format!("{SPLIT_HEADER}2026-02-01,buy,XYZ,1,2,PRIVATE!,,\n2026-02-02,buy,XYZ,1,2,USD,,\n"),
+    );
+    let result = c.run(&["-p", "futu", "-s", "rows.csv"]);
+    let err = String::from_utf8_lossy(&result.stderr);
+    let warning = err.lines().find(|l| l.contains("stage=map")).unwrap();
+    assert!(
+        warning.contains("provider=futu")
+            && warning.contains("line=2")
+            && warning.contains("reason=")
+    );
+    assert!(!err.contains("PRIVATE"));
+    success(result);
+}

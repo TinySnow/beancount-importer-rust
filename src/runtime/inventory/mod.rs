@@ -47,7 +47,8 @@ pub(crate) struct InventoryState {
     /// 按 `(账户, 商品)` 分组的库存 lot 队列。
     lots: HashMap<(String, String), lot_matcher::Lots>,
     // No inventory diagnostics for an import rejected during transformation.
-    pub(super) unmatched: Vec<(chrono::NaiveDate, String, Decimal)>,
+    pub(super) unmatched: usize,
+    pub(super) unmatched_seeds: Vec<(usize, usize)>,
 }
 
 /// 测试辅助入口：不加载 seed 文件，仅使用当前交易切片推导库存并补全卖出成本。

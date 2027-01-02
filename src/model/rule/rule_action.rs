@@ -64,6 +64,7 @@ pub struct RuleAction {
     pub flag: Option<char>,
 
     /// 要合并的元数据键值。
+    #[serde(deserialize_with = "crate::utils::metadata::unique_fields")]
     pub metadata: HashMap<String, String>,
 
     /// 是否忽略该交易记录。

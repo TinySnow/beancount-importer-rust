@@ -1,5 +1,6 @@
 //! Minimal seed grammar. Never interpret a malformed cost as a FIFO wildcard.
 use crate::model::account::cost::Cost;
+use crate::utils::currency_kind::is_fiat_currency;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
@@ -44,7 +45,17 @@ pub(super) fn parse_seed_posting_line(
     let (units, rest) = rest
         .split_once(char::is_whitespace)
         .ok_or("missing seed commodity")?;
-    let quantity = Decimal::from_str_exact(units).map_err(|_| "invalid seed quantity")?;
+    // The writer pads even a 29-digit integer to decimal_places. Only
+    // discard fractional zero padding, never significant digits.
+    let quantity = Decimal::from_str_exact(units)
+        .or_else(|err| {
+            if units.contains('.') && units.ends_with('0') {
+                Decimal::from_str_exact(units.trim_end_matches('0'))
+            } else {
+                Err(err)
+            }
+        })
+        .map_err(|_| "invalid seed quantity")?;
     let rest = rest.trim_start();
     let end = rest
         .find(|c: char| c.is_whitespace() || matches!(c, '{' | '@' | ';'))
@@ -55,6 +66,7 @@ pub(super) fn parse_seed_posting_line(
     }
     let mut tail = tail.trim_start();
     let mut cost = None;
+    let annotated = tail.starts_with('{');
     if let Some(raw) = tail.strip_prefix('{') {
         let (basis, rest) = raw.split_once('}').ok_or("unclosed cost")?;
         tail = rest.trim_start();
@@ -64,6 +76,11 @@ pub(super) fn parse_seed_posting_line(
     }
     if !tail.is_empty() && !tail.starts_with(['@', ';']) {
         return Err("unsupported position suffix");
+    }
+    // A ticker can also be an ISO currency code. A cost annotation
+    // (including {}) distinguishes a position from plain cash on replay.
+    if is_fiat_currency(commodity) && !annotated {
+        return Ok(None);
     }
     Ok(Some(ParsedSeedPosting {
         account: account.into(),

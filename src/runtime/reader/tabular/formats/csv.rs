@@ -137,10 +137,7 @@ impl TabularRecordReader {
             row.line_no = skip + line(&reader);
             if !reader
                 .read_record(&mut record)
-                .map_err(|error| ImporterError::Parse {
-                    line: row.line_no,
-                    message: format!("stage=csv {error}"),
-                })?
+                .map_err(|error| ImporterError::Csv(error).at_row("csv", row.line_no))?
             {
                 return Ok(false);
             }

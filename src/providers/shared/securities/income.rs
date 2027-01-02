@@ -25,12 +25,7 @@ use crate::{
 pub(super) fn build_cash_income_transaction(
     mut ctx: SecurityRecordContext,
 ) -> ImporterResult<Transaction> {
-    let amount = ctx.amount(|| {
-        format!(
-            "Missing cash amount for security cash income '{}'",
-            ctx.record.transaction_type.as_deref().unwrap_or("")
-        )
-    })?;
+    let amount = ctx.amount(|| "Missing cash amount for security cash income".into())?;
     let narration = ctx.narration("Security income");
     let config = ctx.config;
     let match_result = &ctx.rules;
@@ -56,11 +51,11 @@ pub(super) fn build_cash_income_transaction(
     } else {
         (cash_account, income_account)
     };
-    let fee_total = record
-        .fee
-        .unwrap_or_default()
-        .checked_add(record.tax.unwrap_or_default())
-        .ok_or_else(|| ImporterError::Conversion("income fee overflow".into()))?;
+    let fee_total = crate::utils::decimal::exact_add(
+        record.fee.unwrap_or_default(),
+        record.tax.unwrap_or_default(),
+    )
+    .ok_or_else(|| ImporterError::Conversion("income fee overflow or precision loss".into()))?;
     let tx = cash_transaction(
         ctx.date,
         narration,

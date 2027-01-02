@@ -1,6 +1,6 @@
 //! Shared presentation boundary. Financial events are complete before rules add display fields.
 use crate::{
-    error::{ImporterError, ImporterResult},
+    error::ImporterResult,
     model::{
         account::{amount::Amount, posting::Posting},
         config::meta_value::MetaValue,
@@ -8,44 +8,9 @@ use crate::{
         rule::match_result::MatchResult,
         transaction::{FinancialEvent, Transaction},
     },
-    utils::metadata::normalize_metadata_key,
+    utils::metadata::{insert_unique, normalize_metadata_key},
 };
 use rust_decimal::Decimal;
-use std::collections::HashMap;
-
-/// Aliases within one layer must agree. Never depend on HashMap iteration order.
-fn insert_unique<T: PartialEq>(
-    map: &mut HashMap<String, T>,
-    key: String,
-    value: T,
-) -> ImporterResult<()> {
-    use std::collections::hash_map::Entry;
-    match map.entry(key) {
-        Entry::Occupied(old) if old.get() != &value => Err(ImporterError::Conversion(format!(
-            "conflicting metadata aliases for {}",
-            old.key()
-        ))),
-        slot => {
-            slot.or_insert(value);
-            Ok(())
-        }
-    }
-}
-
-pub(crate) fn rule_metadata(
-    provider: &str,
-    metadata: &HashMap<String, String>,
-) -> ImporterResult<HashMap<String, String>> {
-    let mut normalized = HashMap::with_capacity(metadata.len());
-    for (key, value) in metadata {
-        insert_unique(
-            &mut normalized,
-            normalize_metadata_key(provider, key),
-            value.clone(),
-        )?;
-    }
-    Ok(normalized)
-}
 
 pub(crate) fn enrich(
     mut tx: Transaction,
@@ -76,15 +41,17 @@ pub(crate) fn enrich(
             MetaValue::String(value),
         )?;
     }
+    // The standard field may be a full name and the explicit display
+    // column a short name (Yinhe). Use the full name only as a fallback.
     if let Some(name) = row.security_name {
         tx.metadata
             .entry("securityName".into())
             .or_insert(MetaValue::String(name));
     }
-    if !rules.metadata.is_empty() {
-        for (key, value) in rule_metadata(provider, &rules.metadata)? {
-            tx.metadata.insert(key, MetaValue::String(value));
-        }
+    // Each action was checked separately before merging in precedence order.
+    for (key, value) in &rules.metadata {
+        tx.metadata
+            .insert(key.clone(), MetaValue::String(value.clone()));
     }
     // A missing fee or an unresolved gain must also stay missing.
     tx.metadata.retain(|key, _| {

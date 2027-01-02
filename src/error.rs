@@ -86,6 +86,23 @@ pub enum ImporterError {
         message: String,
     },
 
+    /// A physical statement or seed row. Keep the cause available to library callers.
+    #[error("Parse error at line {line}: stage={stage} line={line} reason={source}")]
+    Row {
+        stage: &'static str,
+        line: usize,
+        #[source]
+        source: Box<ImporterError>,
+    },
+
+    /// CLI task context, independent of the originating stage.
+    #[error("{context}: {source}")]
+    Task {
+        context: String,
+        #[source]
+        source: Box<ImporterError>,
+    },
+
     /// 字段映射错误
     #[error("Field mapping error: field '{field}' not found in record")]
     FieldMapping {
@@ -135,6 +152,21 @@ pub enum ImporterError {
 }
 
 impl ImporterError {
+    pub(crate) fn at_row(self, stage: &'static str, line: usize) -> Self {
+        Self::Row {
+            stage,
+            line,
+            source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn in_task(self, context: String) -> Self {
+        Self::Task {
+            context,
+            source: Box::new(self),
+        }
+    }
+
     /// 创建未分类的内部错误。
     ///
     /// 通常用于包裹带运行时上下文的既有错误，或在无法匹配

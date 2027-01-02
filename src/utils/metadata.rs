@@ -12,8 +12,68 @@
 //! assert_eq!(normalize_metadata_key("wechat", "payment_method"), "method");
 //! ```
 
-use std::collections::hash_map::DefaultHasher;
+use crate::error::{ImporterError, ImporterResult};
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
+
+/// Aliases within one layer must agree. Never depend on HashMap iteration order.
+pub(crate) fn insert_unique<T: PartialEq>(
+    map: &mut HashMap<String, T>,
+    key: String,
+    value: T,
+) -> ImporterResult<()> {
+    use std::collections::hash_map::Entry;
+    match map.entry(key) {
+        Entry::Occupied(old) if old.get() != &value => Err(ImporterError::Conversion(format!(
+            "conflicting metadata aliases for {}",
+            old.key()
+        ))),
+        slot => {
+            slot.or_insert(value);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn rule_metadata(
+    provider: &str,
+    metadata: &HashMap<String, String>,
+) -> ImporterResult<HashMap<String, String>> {
+    let mut normalized = HashMap::with_capacity(metadata.len());
+    for (key, value) in metadata {
+        insert_unique(
+            &mut normalized,
+            normalize_metadata_key(provider, key),
+            value.clone(),
+        )?;
+    }
+    Ok(normalized)
+}
+
+/// serde's default HashMap visitor silently drops earlier duplicate keys.
+/// Check exact duplicates before header binding or alias normalization.
+pub(crate) fn unique_fields<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    struct Fields;
+    impl<'de> serde::de::Visitor<'de> for Fields {
+        type Value = HashMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a field mapping")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut fields = HashMap::new();
+            while let Some((key, value)) = input.next_entry()? {
+                insert_unique(&mut fields, key, value).map_err(serde::de::Error::custom)?;
+            }
+            Ok(fields)
+        }
+    }
+    deserializer.deserialize_map(Fields)
+}
 
 /// 将供应商元数据键规范化为便于迁移的英文键名。
 ///
@@ -43,7 +103,18 @@ pub fn normalize_metadata_key(_provider: &str, raw_key: &str) -> String {
         return mapped.to_string();
     }
 
-    ensure_beancount_metadata_key(key)
+    let canonical = ensure_beancount_metadata_key(key);
+    // Acronyms and punctuation must not create lookalikes of calculated fields.
+    match canonical.to_ascii_lowercase().as_str() {
+        "grosspnl" => "grossPnl".into(),
+        "netpnl" => "netPnl".into(),
+        "feetotal" => "feeTotal".into(),
+        "fee" => "fee".into(),
+        "tax" => "tax".into(),
+        "symbol" => "symbol".into(),
+        "source" => "source".into(),
+        _ => canonical,
+    }
 }
 
 /// 确保元数据键是 Beancount 可接受的 ASCII 标识符。

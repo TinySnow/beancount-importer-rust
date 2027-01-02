@@ -16,11 +16,12 @@ use crate::{
         data::raw_record::RawRecord,
         transaction::{FinancialEvent, Transaction},
     },
+    utils::decimal::{exact_add, exact_mul, exact_sub},
 };
 use rust_decimal::Decimal;
 
 fn event(row: &RawRecord, symbol: &str, currency: &str) -> ImporterResult<FinancialEvent> {
-    let invalid = |message: &str| ImporterError::Conversion(format!("{message} symbol={symbol}"));
+    let invalid = |message: &str| ImporterError::Conversion(message.into());
     let units = row
         .quantity
         .ok_or_else(|| invalid("Missing quantity"))?
@@ -53,24 +54,16 @@ fn event(row: &RawRecord, symbol: &str, currency: &str) -> ImporterResult<Financ
         });
     }
 
-    let side =
-        infer_trade_direction(row.transaction_type.as_deref(), row.amount).ok_or_else(|| {
-            invalid(&format!(
-                "Cannot determine buy/sell direction for transaction type '{}'",
-                row.transaction_type.as_deref().unwrap_or("")
-            ))
-        })?;
+    let side = infer_trade_direction(row.transaction_type.as_deref(), row.amount)
+        .ok_or_else(|| invalid("Cannot determine buy/sell direction"))?;
     if units.is_zero() {
         return Err(invalid("zero quantity"));
     }
     let buy = side == TradeDirection::Buy;
     let repo = is_repo_trade(symbol, row.transaction_type.as_deref());
-    let overflow = || invalid("trade arithmetic out of range");
-    let stated_fees = row
-        .fee
-        .unwrap_or_default()
-        .checked_add(row.tax.unwrap_or_default())
-        .ok_or_else(overflow)?;
+    let overflow = || invalid("trade arithmetic out of range or precision loss");
+    let stated_fees =
+        exact_add(row.fee.unwrap_or_default(), row.tax.unwrap_or_default()).ok_or_else(overflow)?;
     let price = if repo {
         Decimal::from(REPO_FACE_VALUE)
     } else if let Some(value) = row.unit_price {
@@ -81,28 +74,30 @@ fn event(row: &RawRecord, symbol: &str, currency: &str) -> ImporterResult<Financ
             .ok_or_else(|| invalid("missing both price and amount"))?
             .abs();
         let principal = if buy {
-            paid.checked_sub(stated_fees)
+            exact_sub(paid, stated_fees)
         } else {
-            paid.checked_add(stated_fees)
+            exact_add(paid, stated_fees)
         };
+        let principal = principal.ok_or_else(overflow)?;
         principal
-            .and_then(|v| v.checked_div(units))
+            .checked_div(units)
+            .filter(|price| exact_mul(*price, units) == Some(principal))
             .ok_or_else(overflow)?
     };
     if price < Decimal::ZERO {
         return Err(invalid("negative trade price"));
     }
-    let principal = units.checked_mul(price).ok_or_else(overflow)?;
+    let principal = exact_mul(units, price).ok_or_else(overflow)?;
     let cash = match row.amount {
         Some(value) => value.abs(),
-        None if buy => principal.checked_add(stated_fees).ok_or_else(overflow)?,
-        None => principal.checked_sub(stated_fees).ok_or_else(overflow)?,
+        None if buy => exact_add(principal, stated_fees).ok_or_else(overflow)?,
+        None => exact_sub(principal, stated_fees).ok_or_else(overflow)?,
     };
     if cash < Decimal::ZERO {
         return Err(invalid("fees exceed gross proceeds"));
     }
     // Only an absent statement fee permits inference from the settlement delta.
-    let delta = cash.checked_sub(principal).ok_or_else(overflow)?;
+    let delta = exact_sub(cash, principal).ok_or_else(overflow)?;
     let fees = if row.fee.is_some() || row.tax.is_some() {
         stated_fees
     } else if (buy && delta > Decimal::ZERO) || (!buy && delta < Decimal::ZERO) {

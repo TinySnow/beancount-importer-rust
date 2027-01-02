@@ -55,14 +55,9 @@ pub(super) fn transform_records(
                     .any(|p| p.inferred_cost || p.cost.is_some())
                 {
                     let split = matches!(tx.event(), Some(FinancialEvent::Split { .. }));
-                    let at_line = |e: ImporterError| ImporterError::Parse {
-                        line,
-                        message: e.to_string(),
-                    };
                     if split && !fifo {
-                        return Err(at_line(ImporterError::Conversion(
-                            "stage=inventory split requires FIFO".into(),
-                        )));
+                        return Err(ImporterError::Conversion("split requires FIFO".into())
+                            .at_row("inventory", line));
                     }
                     if loaded.output.account_prefix.is_some() {
                         for posting in &mut tx.postings {
@@ -80,28 +75,28 @@ pub(super) fn transform_records(
                             None => inventory.insert(replay(&loaded.seeds, cutoff)?),
                         };
                         resolve_inferred_cost_postings_with_inventory(trade, state)
-                            .map_err(at_line)?;
-                        unmatched.extend(state.unmatched.drain(..).map(|entry| (line, entry)));
+                            .map_err(|e| e.at_row("inventory", line))?;
+                        unmatched.extend(std::iter::repeat_n(
+                            line,
+                            std::mem::take(&mut state.unmatched),
+                        ));
                     }
                     if !split {
-                        annotate_trade_profit_metadata(trade).map_err(at_line)?;
+                        annotate_trade_profit_metadata(trade).map_err(|e| e.at_row("pnl", line))?;
                     }
                 }
-                ledger.push(&tx, key).map_err(|e| {
-                    ImporterError::Io(e).with_context(format!("stage=render line={line}"))
-                })?;
+                ledger
+                    .push(&tx, key)
+                    .map_err(|e| ImporterError::Io(e).at_row("render", line))?;
             }
             Ok(None) => ignored += 1,
             Err(error) => {
-                let error = ImporterError::Parse {
-                    line,
-                    message: format!("stage=transform provider={} {error}", provider.name()),
-                };
+                let error = error.at_row("transform", line);
                 if loaded.reader.strict_mode {
                     return Err(error);
                 }
                 failed += 1;
-                warn!("{error}");
+                warn!("provider={} {error}", provider.name());
             }
         }
         Ok(())
@@ -133,10 +128,20 @@ pub(super) fn transform_records(
         provider.name(),
         unmatched.len()
     );
-    for (line, (date, commodity, rest)) in unmatched {
+    // Report the affected posting, without logging dates, symbols or quantities.
+    for line in unmatched {
         warn!(
-            "stage=inventory line={line} date={date} commodity={commodity} unmatched={rest} check inventory_seed_files"
+            "stage=inventory provider={} line={line} unmatched=1 reason=insufficient_inventory check inventory_seed_files",
+            provider.name()
         );
+    }
+    if let Some(state) = inventory {
+        for (seed, line) in state.unmatched_seeds {
+            warn!(
+                "stage=inventory provider={} seed_index={seed} line={line} unmatched=1 reason=insufficient_history check prior holdings",
+                provider.name()
+            );
+        }
     }
     Ok(ledger)
 }

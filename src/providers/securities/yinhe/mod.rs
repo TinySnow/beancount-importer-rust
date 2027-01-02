@@ -89,7 +89,7 @@ fn build_yinhe_interest_rollover_transaction(
     rule_engine: &RuleEngine,
     config: &ProviderConfig,
 ) -> ImporterResult<Option<Transaction>> {
-    let match_result = rule_engine.match_record(&record);
+    let match_result = rule_engine.match_for_import(&record, provider.name())?;
     if match_result.ignore {
         return Ok(None);
     }

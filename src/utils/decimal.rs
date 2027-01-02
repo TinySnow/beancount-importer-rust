@@ -107,10 +107,64 @@ pub fn parse_decimal_with_transform(s: &str, transform: Option<&str>) -> Option<
     })
 }
 
+/// Decimal's checked operations can still round to fit the 96-bit mantissa.
+/// A sum is exact only if removing either addend recovers the other.
+pub(crate) fn exact_add(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let result = a.checked_add(b)?;
+    (result.scale() >= a.scale().max(b.scale())
+        || (result.checked_sub(a) == Some(b) && result.checked_sub(b) == Some(a)))
+    .then_some(result)
+}
+
+/// Use checked_sub directly to preserve the sign and scale of a zero result.
+pub(crate) fn exact_sub(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let result = a.checked_sub(b)?;
+    (result.scale() >= a.scale().max(b.scale())
+        || (result.checked_add(b) == Some(a) && a.checked_sub(result) == Some(b)))
+    .then_some(result)
+}
+
+/// A reduction in product scale is lossless only when every discarded
+/// decimal digit is zero. Count factors in the operands, without constructing
+/// a potentially 192-bit product. This also handles cross factors (2 * 5).
+pub(crate) fn exact_mul(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let result = a.checked_mul(b)?;
+    let dropped = (a.scale() + b.scale()).saturating_sub(result.scale());
+    if dropped == 0 || a.is_zero() || b.is_zero() {
+        return Some(result);
+    }
+    let factors = |mut n: i128, divisor: i128| {
+        let mut count = 0;
+        while n % divisor == 0 {
+            count += 1;
+            n /= divisor;
+        }
+        count
+    };
+    [2, 5]
+        .into_iter()
+        .all(|d| factors(a.mantissa(), d) + factors(b.mantissa(), d) >= dropped)
+        .then_some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn exact_arithmetic_rejects_rounding_but_accepts_zero_padding_and_cross_factors() {
+        let tick = Decimal::new(1, 28);
+        assert_eq!(exact_add(Decimal::MAX, tick), None);
+        assert_eq!(exact_sub(Decimal::MAX, tick), None);
+        assert_eq!(exact_mul(tick, dec!(0.5)), None);
+        assert_eq!(exact_mul(Decimal::new(2, 28), dec!(0.5)), Some(tick));
+        assert_eq!(exact_mul(Decimal::MAX, dec!(1.00)), Some(Decimal::MAX));
+        assert_eq!(
+            exact_sub(Decimal::ZERO, Decimal::ZERO).unwrap().to_string(),
+            "0"
+        );
+    }
 
     #[test]
     fn test_simple() {

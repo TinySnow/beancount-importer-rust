@@ -126,6 +126,43 @@ impl<'a> RuleEngine<'a> {
     }
 
     pub fn match_record(&self, record: &RawRecord) -> MatchResult {
+        let mut result = MatchResult::default();
+        self.for_each_match(record, |rule, captures| {
+            result.apply_action_with_captures(&rule.action, captures);
+            Ok(())
+        })
+        .unwrap_or_else(|never: std::convert::Infallible| match never {});
+        result
+    }
+
+    // Public callers can construct an engine without CLI preflight. Normalize
+    // each matched action separately, never the combined map of several rules.
+    pub(crate) fn match_for_import(
+        &self,
+        record: &RawRecord,
+        provider: &str,
+    ) -> crate::error::ImporterResult<MatchResult> {
+        let mut result = MatchResult::default();
+        self.for_each_match::<crate::error::ImporterError>(record, |rule, captures| {
+            result.apply_fields(&rule.action, captures);
+            if !rule.action.metadata.is_empty() {
+                result
+                    .metadata
+                    .extend(crate::utils::metadata::rule_metadata(
+                        provider,
+                        &rule.action.metadata,
+                    )?);
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    fn for_each_match<E>(
+        &self,
+        record: &RawRecord,
+        mut apply: impl FnMut(&Rule, &[String]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut candidates = Vec::new();
         for (field, buckets) in &self.exact {
             if let Some(value) = Matcher::field_value(record, field)
@@ -141,7 +178,6 @@ impl<'a> RuleEngine<'a> {
             candidates.sort_unstable();
             &candidates
         };
-        let mut result = MatchResult::default();
         let mut captures = Vec::new();
         for &index in selected {
             let rule = self.ordered[index];
@@ -156,13 +192,13 @@ impl<'a> RuleEngine<'a> {
                 MatchMode::Or => rule.conditions.iter().any(matches),
             };
             if hit {
-                result.apply_action_with_captures(&rule.action, &captures);
+                apply(rule, &captures)?;
                 if rule.terminal {
                     break;
                 }
             }
         }
-        result
+        Ok(())
     }
 }
 

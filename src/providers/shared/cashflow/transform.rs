@@ -34,7 +34,7 @@ pub(crate) fn transform_cashflow_record(
     rule_engine: &RuleEngine,
     config: &ProviderConfig,
 ) -> ImporterResult<Option<Transaction>> {
-    let mut match_result = rule_engine.match_record(&record);
+    let mut match_result = rule_engine.match_for_import(&record, provider.name())?;
     if match_result.ignore {
         return Ok(None);
     }
